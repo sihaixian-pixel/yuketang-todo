@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import sync_playwright
 
+from yuketang_todo import __version__
 from yuketang_todo.cli import _is_server_alive
 from yuketang_todo.collector_yuketang import (
     collect_yuketang,
@@ -349,6 +350,7 @@ def test_frontend_note_only_edit_does_not_override_deadline_and_safe_href_and_co
                 "last_sync_at": "2026-12-24T20:00:00+08:00",
                 "last_sync_message": "雨课堂登录已过期，请点击重新登录。",
                 "warnings": [],
+                "last_seen_version": __version__,
             },
         )
     )

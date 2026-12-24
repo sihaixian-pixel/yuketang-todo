@@ -262,3 +262,63 @@ def test_learn_activities_extracts_nested_content_score_d_and_leaf_id():
     assert tasks[0].raw_id == "52981059"
     assert tasks[0].deadline_text == "2027-01-31 23:59"
     assert tasks[0].extra["courseware_id"] == "2574264"
+
+
+def test_type5_exam_paper_numeric_status_and_score_never_ambiguous():
+    course = CourseMeta(classroom_id="999", course_name="概率统计")
+    acts = [
+        {
+            "type": 5,
+            "courseware_id": "p1",
+            "title": "第二章测试(5)",
+            "status": 3,
+            "score": 100,
+            "total_score": 100,
+            "problem_count": 11,
+            "progress": 0,
+            "unfinished": 0,
+            "is_single_paper": True,
+            "deadline": 1793931480000,
+        },
+        {
+            "type": 5,
+            "courseware_id": "p2",
+            "title": "第三次作业",
+            "status": 2,
+            "score": None,
+            "total_score": 10,
+            "problem_count": 1,
+            "progress": 0,
+            "is_single_paper": True,
+        },
+        {
+            "type": 5,
+            "courseware_id": "p3",
+            "title": "未开始测验",
+            "status": 0,
+            "score": None,
+            "total_score": 60,
+            "progress": 0,
+            "is_single_paper": True,
+        },
+        {
+            "type": 5,
+            "courseware_id": "p4",
+            "title": "答题中测验",
+            "status": 1,
+            "score": None,
+            "total_score": 60,
+            "progress": 0,
+            "is_single_paper": True,
+        },
+    ]
+    tasks = parse_learn_activities(acts, course, "https://changjiang.yuketang.cn")
+    by_id = {t.raw_id: t for t in tasks}
+    assert by_id["p1"].platform_done is True
+    assert "100/100" in by_id["p1"].platform_status
+    assert by_id["p2"].platform_done is True
+    assert "已提交" in by_id["p2"].platform_status
+    assert by_id["p3"].platform_done is False
+    assert by_id["p3"].platform_status == "未开始"
+    assert by_id["p4"].platform_done is False
+    assert by_id["p4"].platform_status == "进行中"

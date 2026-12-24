@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import __version__
 from .browser import open_for_login
 from .collector_yuketang import collect_yuketang
 from .models import (
@@ -22,6 +23,7 @@ from .models import (
     compute_course_stats,
     compute_global_stats,
     compute_urgency,
+    extract_deadline_from_text,
     is_task_visible_under_settings,
     make_custom_task_id,
     now_iso,
@@ -33,6 +35,14 @@ from .models import (
 )
 from .storage import ALLOWED_CONFIG_KEYS, AppState, AppStorage
 from .sync_engine import CollectedSyncBatch, merge_yuketang_sync
+from .updater import (
+    CHANGELOG,
+    RELEASES_PAGE_URL,
+    check_latest_release,
+    download_and_schedule_self_update,
+    is_frozen_onefile,
+    validate_release_asset_url,
+)
 
 
 def resolve_static_dir() -> Path:
@@ -149,7 +159,48 @@ class AutoSyncScheduler:
             self._trigger()
 
 
-def build_state_payload(storage: AppStorage, sync_job: SyncJobState) -> dict[str, Any]:
+class UpdateCache:
+    """Thread-safe cache for GitHub Release update status."""
+
+    def __init__(self, current_version: str) -> None:
+        self._lock = threading.Lock()
+        self._info: dict[str, Any] = {
+            "ok": False,
+            "checked_at": "",
+            "current_version": current_version,
+            "latest_version": "",
+            "has_update": False,
+            "release_name": "",
+            "release_notes": "",
+            "release_url": RELEASES_PAGE_URL,
+            "published_at": "",
+            "exe_url": "",
+            "exe_size": 0,
+            "zip_url": "",
+            "zip_size": 0,
+            "error": "",
+            "restarting": False,
+        }
+
+    def update(self, info: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._info.update(info)
+            return dict(self._info)
+
+    def mark_restarting(self) -> None:
+        with self._lock:
+            self._info["restarting"] = True
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._info)
+
+
+def build_state_payload(
+    storage: AppStorage,
+    sync_job: SyncJobState,
+    update_cache: UpdateCache | None = None,
+) -> dict[str, Any]:
     now_ts = int(datetime.now(LOCAL_TZ).timestamp())
     config = storage.load_config()
     state = storage.load_state()
@@ -183,6 +234,10 @@ def build_state_payload(storage: AppStorage, sync_job: SyncJobState) -> dict[str
             active_tasks.append(d)
 
     return {
+        "app_version": __version__,
+        "changelog": CHANGELOG,
+        "can_self_update": is_frozen_onefile(),
+        "update_info": update_cache.snapshot() if update_cache is not None else {},
         "config": config,
         "courses": courses,
         "tasks": active_tasks,
@@ -239,6 +294,8 @@ class YuketangHTTPServer(ThreadingHTTPServer):
     def server_close(self) -> None:
         if hasattr(self, "scheduler") and self.scheduler is not None:
             self.scheduler.stop()
+        if hasattr(self, "_update_timer") and self._update_timer is not None:
+            self._update_timer.cancel()
         super().server_close()
 
 
@@ -248,14 +305,17 @@ def create_server(
     port: int | None = None,
     sync_fn: Callable[..., CollectedSyncBatch] | None = None,
     login_fn: Callable[..., tuple[bool, str]] | None = None,
+    update_check_fn: Callable[[str], dict[str, Any]] | None = None,
     enable_scheduler: bool = True,
 ) -> YuketangHTTPServer:
     cfg = storage.load_config()
     bind_host = host if host is not None else str(cfg.get("server_host") or "127.0.0.1")
     bind_port = port if port is not None else int(cfg.get("server_port") or 8770)
     sync_job = SyncJobState()
+    update_cache = UpdateCache(__version__)
     effective_sync = sync_fn or collect_yuketang
     effective_login = login_fn or open_for_login
+    effective_update_check = update_check_fn or check_latest_release
 
     def _start_sync_thread(background: bool = False, force_visible: bool = False) -> bool:
         action = "sync:background" if background else "sync:manual"
@@ -374,7 +434,13 @@ def create_server(
                 return
 
             if path == "/api/state":
-                self._send_json(build_state_payload(storage, sync_job))
+                self._send_json(build_state_payload(storage, sync_job, update_cache=update_cache))
+                return
+
+            if path == "/api/update-check":
+                info = effective_update_check(__version__)
+                snap = update_cache.update(info)
+                self._send_json({**snap, "can_self_update": is_frozen_onefile()})
                 return
 
             if path == "/api/export":
@@ -497,7 +563,14 @@ def create_server(
                     self._send_json({"error": "链接仅支持 http:// 或 https:// 网址"}, status=400)
                     return
                 note = str(body.get("note") or "").strip()
-                dl_ts, dl_text = parse_deadline(body.get("deadline"))
+                raw_dl = body.get("deadline")
+                auto_parse = bool(body.get("auto_parse_deadline", True))
+                if raw_dl is not None and str(raw_dl).strip() != "":
+                    dl_ts, dl_text = parse_deadline(raw_dl)
+                elif auto_parse:
+                    dl_ts, dl_text, _ = extract_deadline_from_text(title)
+                else:
+                    dl_ts, dl_text = None, NO_DEADLINE_TEXT
 
                 def _create(state: AppState) -> TaskItem:
                     resolved_cid = course_id
@@ -660,6 +733,58 @@ def create_server(
                 self._send_json({"ok": True, "config": new_cfg})
                 return
 
+            if path == "/api/meta/ack-version":
+                def _ack(state: AppState) -> str:
+                    state.meta["last_seen_version"] = __version__
+                    return __version__
+
+                _, ver = storage.mutate_state(_ack, regenerate_todo_md=False)
+                self._send_json({"ok": True, "last_seen_version": ver})
+                return
+
+            if path == "/api/update/apply":
+                if not is_frozen_onefile():
+                    self._send_json(
+                        {"error": "当前不是单文件 .exe 版，请点击「前往下载新版」手动下载更新。"},
+                        status=400,
+                    )
+                    return
+                exe_url = str(body.get("exe_url") or update_cache.snapshot().get("exe_url") or "").strip()
+                if not validate_release_asset_url(exe_url):
+                    self._send_json({"error": "未找到有效的更新包下载地址，请重新检查更新。"}, status=400)
+                    return
+                if not sync_job.try_start("update:apply"):
+                    self._send_json({"error": "当前已有同步或更新任务正在运行，请稍候。"}, status=409)
+                    return
+
+                srv_ref = self.server
+
+                def _update_worker() -> None:
+                    err = ""
+                    try:
+                        def _schedule_shutdown() -> None:
+                            update_cache.mark_restarting()
+                            scheduler.stop()
+                            threading.Timer(0.8, srv_ref.shutdown).start()
+
+                        ok, msg = download_and_schedule_self_update(
+                            exe_url,
+                            log_cb=sync_job.log,
+                            on_ready_to_exit=_schedule_shutdown,
+                        )
+                        if not ok:
+                            err = msg
+                            sync_job.log(msg)
+                    except Exception as exc:
+                        err = str(exc)
+                        sync_job.log(f"自动更新异常：{exc}")
+                    finally:
+                        sync_job.finish(error=err)
+
+                threading.Thread(target=_update_worker, daemon=True).start()
+                self._send_json({"ok": True, "started": True})
+                return
+
             if path == "/api/shutdown":
                 self._send_json({"ok": True})
                 scheduler.stop()
@@ -814,6 +939,19 @@ def create_server(
             self._send_json({"error": "Not found"}, status=404)
 
     server = YuketangHTTPServer((bind_host, bind_port), Handler, scheduler=scheduler)
+    server._update_timer = None
     if enable_scheduler:
         scheduler.start()
+
+        def _bg_update_check() -> None:
+            try:
+                info = effective_update_check(__version__)
+                update_cache.update(info)
+            except Exception:
+                pass
+
+        timer = threading.Timer(1.5, _bg_update_check)
+        timer.daemon = True
+        timer.start()
+        server._update_timer = timer
     return server

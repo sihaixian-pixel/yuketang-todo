@@ -257,6 +257,46 @@ a:focus-visible {
   color: #78350f;
 }
 
+/* App Update Banner */
+.update-banner {
+  background: var(--cobalt-soft);
+  border-bottom: 1px solid #c7d8ff;
+  padding: 9px 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: #1e3a8a;
+}
+
+.update-banner-text {
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-has-update {
+  position: relative;
+}
+
+.btn-has-update::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--crimson);
+  position: absolute;
+  top: 5px;
+  right: 5px;
+}
+
 /* Summary Ledger Strip */
 .ledger-strip {
   background: var(--surface);
@@ -550,6 +590,12 @@ a:focus-visible {
 }
 
 /* Quick Add Bar */
+.quick-add-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .quick-add-bar {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -559,6 +605,20 @@ a:focus-visible {
   grid-template-columns: minmax(220px, 1fr) 136px 96px 176px auto;
   gap: 8px;
   align-items: center;
+}
+
+.quick-auto-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--cobalt-soft);
+  border: 1px solid #d5e2ff;
+  font-size: 12.5px;
+  color: var(--cobalt);
+  font-variant-numeric: tabular-nums;
 }
 
 .quick-input-title,
@@ -1289,9 +1349,148 @@ a:focus-visible {
   color: var(--ink-muted);
 }
 
-/* Help Modal */
+/* Help & Changelog Modal */
+.help-header-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+
+.help-tabs {
+  display: inline-flex;
+  background: var(--surface-subtle);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+}
+
+.help-tab {
+  border: none;
+  background: transparent;
+  padding: 4px 11px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.help-tab.active {
+  background: var(--surface);
+  color: var(--cobalt);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(22, 27, 38, 0.06);
+}
+
+.help-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 .help-body {
   gap: 16px;
+}
+
+.help-footer-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.upgrade-notice {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--jade-soft);
+  border: 1px solid #99e2d4;
+  color: var(--jade);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.remote-update-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--cobalt-soft);
+  border: 1px solid #c7d8ff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.remote-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.remote-update-notes {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+  line-height: 1.55;
+}
+
+.changelog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.changelog-item {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: #fafbfd;
+}
+
+.changelog-item.is-current {
+  border-color: #c7d8ff;
+  background: var(--surface);
+}
+
+.changelog-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.changelog-ver {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.changelog-date {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.changelog-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  margin-bottom: 6px;
+}
+
+.changelog-bullets {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.55;
 }
 
 .help-section h4 {

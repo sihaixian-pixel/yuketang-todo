@@ -9,6 +9,7 @@ from yuketang_todo.models import (
     compute_course_stats,
     compute_global_stats,
     compute_urgency,
+    extract_deadline_from_text,
     make_custom_task_id,
     make_yuketang_task_id,
     normalize_title,
@@ -265,3 +266,28 @@ def test_id_helpers_and_urgency_sorting():
         ]
     )
     assert [x.id for x in ordered] == ["a", "b"]
+
+
+def test_extract_deadline_from_natural_chinese_text():
+    # 2026-12-24 is Thursday (weekday=3)
+    now = datetime(2026, 12, 24, 14, 0, tzinfo=LOCAL_TZ)
+
+    ts1, txt1, m1 = extract_deadline_from_text("明天下午5点交有机化学实验报告", now=now)
+    assert ts1 is not None and txt1 == "2026-12-25 17:00" and "明天" in m1
+
+    ts2, txt2, _ = extract_deadline_from_text("后天晚上8点半开组会", now=now)
+    assert ts2 is not None and txt2 == "2026-12-26 20:30"
+
+    ts3, txt3, _ = extract_deadline_from_text("周五前交数理统计纸质作业", now=now)
+    assert ts3 is not None and txt3 == "2026-12-25 23:59"
+
+    ts4, txt4, _ = extract_deadline_from_text("下周三18:00交实习报告", now=now)
+    assert ts4 is not None and txt4 == "2026-12-30 18:00"
+
+    ts5, txt5, _ = extract_deadline_from_text("12.28晚10点前交物理作业", now=now)
+    assert ts5 is not None and txt5 == "2026-12-28 22:00"
+
+    ts6, txt6, _ = extract_deadline_from_text("今晚11点提交预习报告", now=now)
+    assert ts6 is not None and txt6 == "2026-12-24 23:00"
+
+    assert extract_deadline_from_text("买一本有机化学参考书", now=now) == (None, "无明确截止时间", "")

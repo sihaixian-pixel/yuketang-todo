@@ -43,6 +43,17 @@
       <button type="button" class="btn btn-warning-solid" id="btn-banner-relogin">重新扫码登录</button>
     </div>
 
+    <!-- App Update Available Banner -->
+    <div class="update-banner hidden" id="update-banner" role="status">
+      <div class="update-banner-text" id="update-banner-text"></div>
+      <div class="update-banner-actions">
+        <button type="button" class="btn btn-sm btn-secondary" id="btn-update-notes">查看更新内容</button>
+        <button type="button" class="btn btn-sm btn-primary hidden" id="btn-update-apply">一键自动更新</button>
+        <a class="btn btn-sm btn-secondary" id="btn-update-download" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">前往下载新版 ↗</a>
+        <button type="button" class="btn btn-sm btn-ghost" id="btn-update-dismiss">稍后</button>
+      </div>
+    </div>
+
     <!-- Summary Ledger Strip -->
     <section class="ledger-strip" aria-label="总体统计">
       <div class="ledger-cell">
@@ -108,32 +119,38 @@
       <!-- Right Main Workspace: To-Do List -->
       <main class="main-panel">
         <!-- Quick Add Bar -->
-        <form class="quick-add-bar" id="quick-add-form" autocomplete="off">
-          <input
-            type="text"
-            id="quick-title"
-            class="quick-input-title"
-            placeholder="添加雨课堂外任务（如纸质作业、实验报告），回车保存..."
-            required
-          />
-          <select id="quick-course" class="quick-select" aria-label="关联课程">
-            <option value="">其他任务</option>
-          </select>
-          <select id="quick-category" class="quick-select" aria-label="任务类型">
-            <option value="线下作业">线下作业</option>
-            <option value="作业">作业</option>
-            <option value="测验">测验</option>
-            <option value="考试">考试</option>
-            <option value="自定义">自定义</option>
-          </select>
-          <input
-            type="datetime-local"
-            id="quick-deadline"
-            class="quick-input-date"
-            aria-label="截止时间"
-          />
-          <button type="submit" class="btn btn-primary" id="quick-add-btn">添加任务</button>
-        </form>
+        <div class="quick-add-wrap">
+          <form class="quick-add-bar" id="quick-add-form" autocomplete="off">
+            <input
+              type="text"
+              id="quick-title"
+              class="quick-input-title"
+              placeholder="添加任务（支持自动识别日期，如「明天下午5点交实验报告」），回车保存..."
+              required
+            />
+            <select id="quick-course" class="quick-select" aria-label="关联课程">
+              <option value="">其他任务</option>
+            </select>
+            <select id="quick-category" class="quick-select" aria-label="任务类型">
+              <option value="线下作业">线下作业</option>
+              <option value="作业">作业</option>
+              <option value="测验">测验</option>
+              <option value="考试">考试</option>
+              <option value="自定义">自定义</option>
+            </select>
+            <input
+              type="datetime-local"
+              id="quick-deadline"
+              class="quick-input-date"
+              aria-label="截止时间"
+            />
+            <button type="submit" class="btn btn-primary" id="quick-add-btn">添加任务</button>
+          </form>
+          <div class="quick-auto-hint hidden" id="quick-auto-deadline-hint">
+            <span id="quick-auto-deadline-text"></span>
+            <button type="button" class="btn-link" id="btn-clear-auto-deadline">清除</button>
+          </div>
+        </div>
 
         <!-- Filter & Export Toolbar -->
         <div class="toolbar">
@@ -394,64 +411,82 @@
     </div>
   </div>
 
-  <!-- Help & Feature Guide Modal -->
+  <!-- Help & Changelog Modal -->
   <div class="modal-backdrop" id="help-modal" aria-hidden="true">
     <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="help-modal-title">
       <div class="modal-header">
-        <h3 id="help-modal-title">功能与使用说明</h3>
+        <div class="help-header-left">
+          <h3 id="help-modal-title">使用说明与更新日志</h3>
+          <div class="help-tabs" role="tablist" aria-label="说明与更新日志切换">
+            <button type="button" class="help-tab active" data-help-tab="guide" role="tab" aria-selected="true">使用说明</button>
+            <button type="button" class="help-tab" data-help-tab="changelog" role="tab" aria-selected="false">更新日志</button>
+          </div>
+        </div>
         <button type="button" class="btn-icon modal-close" data-close="help-modal" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body help-body">
-        <section class="help-section">
-          <h4>三步快速上手</h4>
-          <ol class="help-steps">
-            <li><strong>首次登录</strong>：点击右上角「登录雨课堂」，在弹出的 Edge 窗口中微信扫码登录（登录态保存在本机 <code>data/browser_profile/</code>，后续一般无需重复登录）。</li>
-            <li><strong>一键同步</strong>：点击「一键同步」，自动扫描课程列表、展开章节学习单元包并读取官方完成进度。</li>
-            <li><strong>筛选本学期科目</strong>：点击左侧「选择科目」或顶部「选择统计科目」，只勾选需要统计的课程，往期旧课一键隐藏。</li>
-          </ol>
-        </section>
+        <div class="help-panel" id="help-panel-guide">
+          <section class="help-section">
+            <h4>三步快速上手</h4>
+            <ol class="help-steps">
+              <li><strong>首次登录</strong>：点击右上角「登录雨课堂」，在弹出的 Edge 窗口中微信扫码登录（登录态保存在本机 <code>data/browser_profile/</code>，后续一般无需重复登录）。</li>
+              <li><strong>一键同步</strong>：点击「一键同步」，自动扫描课程列表、展开章节学习单元包并读取官方完成进度。</li>
+              <li><strong>筛选本学期科目</strong>：点击左侧「选择科目」或顶部「选择统计科目」，只勾选需要统计的课程，往期旧课一键隐藏。</li>
+            </ol>
+          </section>
 
-        <section class="help-section">
-          <h4>核心功能一览</h4>
-          <div class="help-grid">
-            <div class="help-card">
-              <strong>提交后自动打勾完成</strong>
-              <p>同步时直接读取雨课堂官方进度表（精确到做题数如 <code>已完成（2/2）</code>、<code>未完成（0/6）</code> 及图文/视频 <code>已读/未读</code>）。在雨课堂交完作业后再次同步，对应待办会自动打勾并转入「已完成」保留记录。</p>
+          <section class="help-section">
+            <h4>核心功能一览</h4>
+            <div class="help-grid">
+              <div class="help-card">
+                <strong>提交后自动打勾完成</strong>
+                <p>同步时直接读取雨课堂官方进度表与测验成绩（精确到做题数如 <code>已完成（2/2）</code>、测验得分如 <code>已完成（100/100分）</code> 及图文/视频 <code>已读/未读</code>）。交完作业再次同步即自动打勾并转入「已完成」。</p>
+              </div>
+              <div class="help-card">
+                <strong>自然语言识别截止时间</strong>
+                <p>在顶部添加自定义任务时，直接输入如「明天下午5点交实验报告」「周五前交作业」「下周三18:00交报告」「12.28晚10点前」「今晚11点」，会自动识别并填好截止时间，也可随时手动调整或清除。</p>
+              </div>
+              <div class="help-card">
+                <strong>自由选择科目与进度统计</strong>
+                <p>点击「选择科目」支持按名称/教师搜索，以及「全选 / 全不选 / 仅选有待办 / 仅选近180天活跃」。未勾选科目不会计入顶部完成率、待办清单与 <code>todo.md</code>，后续同步也会自动跳过。</p>
+              </div>
+              <div class="help-card">
+                <strong>手动修改截止时间</strong>
+                <p>点击任意雨课堂任务右侧的「改时间 / 备注」可自行调整或清空截止时间。手动修改后的时间在后续同步中<strong>不会被平台覆盖</strong>，也可随时一键「恢复平台原时间」。</p>
+              </div>
+              <div class="help-card">
+                <strong>图文/视频单元 &amp; 待办导出</strong>
+                <p>筛选栏可一键勾选「显示图文/视频」查看全部学习单元；每次同步或勾选都会自动更新本地 <code>data/todo.md</code>（标准 <code>- [ ]</code> / <code>- [x]</code> 格式），也支持一键复制或导出 Markdown / CSV / JSON。</p>
+              </div>
+              <div class="help-card">
+                <strong>在线更新与定时刷新</strong>
+                <p>打开软件自动检查新版本（单文件版支持一键自动下载替换重启，不丢数据）；右上角「设置」支持修改本校雨课堂域名、开启静默无头同步与后台定时刷新。</p>
+              </div>
             </div>
-            <div class="help-card">
-              <strong>自由选择科目与进度统计</strong>
-              <p>点击「选择科目」支持按名称/教师搜索，以及「全选 / 全不选 / 仅选有待办 / 仅选近180天活跃」。未勾选科目不会计入顶部完成率、待办清单与 <code>todo.md</code>，后续同步也会自动跳过。</p>
-            </div>
-            <div class="help-card">
-              <strong>手动修改截止时间</strong>
-              <p>点击任意雨课堂任务右侧的「改时间 / 备注」可自行调整或清空截止时间。手动修改后的时间在后续同步中<strong>不会被平台覆盖</strong>，也可随时一键「恢复平台原时间」。</p>
-            </div>
-            <div class="help-card">
-              <strong>添加雨课堂之外的任务</strong>
-              <p>在顶部快捷输入框填写线下纸质作业、实验报告或群里布置的任务，可选关联课程和截止时间，按回车立即加入待办清单，与雨课堂任务统一打勾、搜索、归档或删除。</p>
-            </div>
-            <div class="help-card">
-              <strong>图文/视频单元 &amp; 待办导出</strong>
-              <p>筛选栏可一键勾选「显示图文/视频」查看全部学习单元；每次同步或勾选都会自动更新本地 <code>data/todo.md</code>（标准 <code>- [ ]</code> / <code>- [x]</code> 格式），也支持一键复制或导出 Markdown / CSV / JSON。</p>
-            </div>
-            <div class="help-card">
-              <strong>自定义域名与定时刷新</strong>
-              <p>本校使用专属雨课堂域名时，点击右上角「设置」修改域名即可；设置中还可开启「静默无头同步」和后台定时刷新（登录过期会顶部提醒，不会突然弹窗打断）。</p>
-            </div>
-          </div>
-        </section>
+          </section>
 
-        <section class="help-section help-privacy">
-          <h4>隐私与分享提醒</h4>
-          <ul>
-            <li>所有待办记录、配置和浏览器登录态仅保存在程序同级 <code>data/</code> 文件夹中，本地服务仅监听 <code>127.0.0.1</code>，绝不上传第三方服务器。</li>
-            <li>本工具严格只读查询，不会自动答题、不会自动提交，也不绕过任何平台验证。</li>
-            <li>如需分享给同学，请直接分享 GitHub 下载链接或未运行过的原始安装包，<strong>切勿把自己运行后生成的 <code>data/</code> 目录发给别人</strong>。</li>
-          </ul>
-        </section>
+          <section class="help-section help-privacy">
+            <h4>隐私与分享提醒</h4>
+            <ul>
+              <li>所有待办记录、配置和浏览器登录态仅保存在程序同级 <code>data/</code> 文件夹中，本地服务仅监听 <code>127.0.0.1</code>，绝不上传第三方服务器。</li>
+              <li>本工具严格只读查询，不会自动答题、不会自动提交，也不绕过任何平台验证。</li>
+              <li>如需分享给同学，请直接分享 GitHub 下载链接或未运行过的原始安装包，<strong>切勿把自己运行后生成的 <code>data/</code> 目录发给别人</strong>。</li>
+            </ul>
+          </section>
+        </div>
+
+        <div class="help-panel hidden" id="help-panel-changelog">
+          <div class="upgrade-notice hidden" id="help-upgrade-notice"></div>
+          <div class="remote-update-card hidden" id="help-remote-update-card"></div>
+          <div class="changelog-list" id="changelog-list"></div>
+        </div>
       </div>
       <div class="modal-footer">
-        <a class="btn-link" href="https://github.com/sihaixian-pixel/yuketang-todo" target="_blank" rel="noopener noreferrer">v0.1.1 · GitHub 项目主页 ↗</a>
+        <div class="help-footer-left">
+          <a class="btn-link" id="help-version-link" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">v0.2.0 · GitHub ↗</a>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-check-update">检查更新</button>
+          <span class="muted-text" id="update-check-status"></span>
+        </div>
         <button type="button" class="btn btn-primary modal-close" data-close="help-modal">我知道了</button>
       </div>
     </div>

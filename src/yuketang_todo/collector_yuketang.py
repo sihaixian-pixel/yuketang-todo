@@ -268,6 +268,46 @@ def evaluate_completion(raw: dict[str, Any]) -> tuple[bool | None, str]:
         if norm in _UNDONE_STATUS_WORDS:
             return False, status.strip()
 
+    # Yuketang type=5 quiz/exam/paper payloads expose integer status + score/total_score:
+    # 0 = 未开始, 1 = 进行中, 2 = 已提交（待批改）, 3 = 已批改/已完成
+    is_paper_like = (
+        raw.get("type") in {4, 5, 20}
+        or "is_single_paper" in raw
+        or "total_score" in raw
+        or "score" in raw
+    )
+    if is_paper_like:
+        def _fmt_score(val: Any) -> str:
+            f = float(val)
+            return str(int(f)) if f.is_integer() else f"{f:g}"
+
+        score_val = raw.get("score")
+        total_score_val = raw.get("total_score")
+        has_score = isinstance(score_val, (int, float)) and not isinstance(score_val, bool)
+        has_total = (
+            isinstance(total_score_val, (int, float))
+            and not isinstance(total_score_val, bool)
+            and total_score_val > 0
+        )
+        if isinstance(status, (int, float)) and not isinstance(status, bool):
+            st_int = int(status)
+            if st_int == 3:
+                if has_score and has_total:
+                    return True, f"已完成（{_fmt_score(score_val)}/{_fmt_score(total_score_val)}分）"
+                if has_score:
+                    return True, f"已完成（{_fmt_score(score_val)}分）"
+                return True, "已完成"
+            if st_int == 2:
+                return True, "已提交（待批改）"
+            if st_int == 1:
+                return False, "进行中"
+            if st_int == 0:
+                return False, "未开始"
+        if has_score:
+            if has_total:
+                return True, f"已完成（{_fmt_score(score_val)}/{_fmt_score(total_score_val)}分）"
+            return True, f"已完成（{_fmt_score(score_val)}分）"
+
     return None, "未完成（待核实）"
 
 

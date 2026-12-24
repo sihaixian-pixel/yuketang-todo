@@ -267,3 +267,36 @@ def test_batch_select_tracked_courses_updates_stats_and_todo_md(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_task_auto_deadline_extraction_and_version_ack_and_update_check(tmp_path):
+    st = AppStorage(tmp_path)
+    srv = create_server(st, host="127.0.0.1", port=0, enable_scheduler=False)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # POST /api/tasks without explicit deadline auto-extracts date from title
+        code, raw = _req(
+            f"{base}/api/tasks",
+            "POST",
+            {"title": "2026-12-28 18:00 交实验报告"},
+        )
+        assert code == 201
+        created = json.loads(raw)["task"]
+        assert created["deadline_text"] == "2026-12-28 18:00"
+
+        # State exposes app_version and changelog; ack-version persists last_seen_version
+        _, sraw = _req(f"{base}/api/state")
+        sp = json.loads(sraw)
+        assert sp["app_version"] == "0.2.0"
+        assert len(sp["changelog"]) >= 3
+        assert sp["meta"].get("last_seen_version", "") == ""
+
+        code, raw = _req(f"{base}/api/meta/ack-version", "POST", {})
+        assert code == 200
+        assert json.loads(raw)["last_seen_version"] == "0.2.0"
+        assert st.load_state().meta["last_seen_version"] == "0.2.0"
+    finally:
+        srv.shutdown()
+        srv.server_close()

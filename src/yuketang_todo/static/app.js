@@ -19,6 +19,12 @@
   let editDeadlineDirty = false;
   let coursePickSelection = new Set();
   let coursePickQuery = "";
+  let initialVersionCheckHandled = false;
+  let updateBannerDismissed = false;
+  let activeHelpTab = "guide";
+  let quickDeadlineManual = false;
+  let quickAutoMatched = false;
+  let quickUserClearedAuto = false;
 
   const ui = {
     courseFilter: "all", // "all" | "custom_only" | classroom_id
@@ -102,6 +108,188 @@
     return "";
   }
 
+  const CN_WEEKDAY_MAP = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0 };
+  const CN_HOUR_MAP = {
+    零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10, 十一: 11, 十二: 12,
+  };
+  const NAT_PERIOD = "(?:凌晨|早上|早晨|上午|中午|下午|午后|傍晚|晚上|夜里|早|晚)";
+  const NAT_CLOCK =
+    `(?:(${NAT_PERIOD})?\\s*(?:(\\d{1,2})\\s*[:：]\\s*(\\d{1,2})|(\\d{1,2}|十二|十一|[一二两三四五六七八九十零])\\s*[点時时]\\s*(半|一刻|三刻|\\d{1,2}\\s*分?)?))`;
+
+  function parseNaturalClock(periodStr, ch, cm, zh, zm, implicitPeriod = "") {
+    const period = (periodStr || implicitPeriod || "").trim();
+    let hour = null;
+    let minute = 0;
+    if (ch !== undefined && cm !== undefined) {
+      hour = Number(ch);
+      minute = Number(cm);
+    } else if (zh !== undefined) {
+      hour = /^\d+$/.test(zh) ? Number(zh) : CN_HOUR_MAP[zh];
+      if (hour === undefined) return null;
+      if (zm && zm.trim()) {
+        const zms = zm.trim().replace(/分$/, "");
+        if (zms === "半") minute = 30;
+        else if (zms === "一刻") minute = 15;
+        else if (zms === "三刻") minute = 45;
+        else if (/^\d+$/.test(zms)) minute = Number(zms);
+        else return null;
+      }
+    } else {
+      return null;
+    }
+    if (["下午", "午后", "傍晚", "晚上", "夜里", "晚"].includes(period)) {
+      if (hour >= 1 && hour <= 11) hour += 12;
+    } else if (period === "中午") {
+      if (hour >= 1 && hour <= 5) hour += 12;
+    } else if (period === "凌晨") {
+      if (hour === 12) hour = 0;
+    }
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+    return [hour, minute];
+  }
+
+  function extractNaturalDeadline(text, nowDate = new Date()) {
+    const s = String(text || "").trim();
+    if (!s) return null;
+    const pad = (n) => String(n).padStart(2, "0");
+
+    function buildRes(y, mo, dy, clock, implicitPeriod, matched) {
+      let hour = 23;
+      let minute = 59;
+      if (clock) {
+        [hour, minute] = clock;
+      } else if (implicitPeriod === "早") {
+        hour = 9;
+        minute = 0;
+      }
+      const d = new Date(y, mo - 1, dy, hour, minute, 0, 0);
+      if (d.getFullYear() !== y || d.getMonth() !== mo - 1 || d.getDate() !== dy) return null;
+      const localVal = `${y}-${pad(mo)}-${pad(dy)}T${pad(hour)}:${pad(minute)}`;
+      const displayText = `${y}-${pad(mo)}-${pad(dy)} ${pad(hour)}:${pad(minute)}`;
+      return { localVal, displayText, matched: matched.trim() };
+    }
+
+    function rollYear(mo, dy) {
+      let y = nowDate.getFullYear();
+      const cand = new Date(y, mo - 1, dy);
+      if (cand.getMonth() !== mo - 1 || cand.getDate() !== dy) return null;
+      const diffDays = (nowDate.getTime() - cand.getTime()) / 86400000;
+      if (diffDays > 180) y += 1;
+      return y;
+    }
+
+    // 1. Full YYYY-MM-DD / YYYY年MM月DD日
+    let re = new RegExp(`(20\\d{2})\\s*[-/.年]\\s*(\\d{1,2})\\s*[-/.月]\\s*(\\d{1,2})(?:\\s*[日号])?(?:\\s*${NAT_CLOCK})?`);
+    let m = s.match(re);
+    if (m) {
+      const clock = parseNaturalClock(m[4], m[5], m[6], m[7], m[8]);
+      const res = buildRes(Number(m[1]), Number(m[2]), Number(m[3]), clock, "", m[0]);
+      if (res) return res;
+    }
+
+    // 2. Chinese M月D日 / M月D号
+    re = new RegExp(`(\\d{1,2})\\s*月\\s*(\\d{1,2})\\s*[日号](?:\\s*${NAT_CLOCK})?`);
+    m = s.match(re);
+    if (m) {
+      const mo = Number(m[1]);
+      const dy = Number(m[2]);
+      const y = rollYear(mo, dy);
+      if (y) {
+        const clock = parseNaturalClock(m[3], m[4], m[5], m[6], m[7]);
+        const res = buildRes(y, mo, dy, clock, "", m[0]);
+        if (res) return res;
+      }
+    }
+
+    // 3. Relative days (今天/今晚/明天/明晚/后天/大后天)
+    re = new RegExp(`(大后天|后天|后晚|明天|明日|明晚|明早|今天|今日|今晚|今早)(?:\\s*${NAT_CLOCK})?`);
+    m = s.match(re);
+    if (m) {
+      const rel = m[1];
+      let offset = 0;
+      if (["明天", "明日", "明晚", "明早"].includes(rel)) offset = 1;
+      else if (["后天", "后晚"].includes(rel)) offset = 2;
+      else if (rel === "大后天") offset = 3;
+      const implicit = rel.endsWith("晚") ? "晚" : rel.endsWith("早") ? "早" : "";
+      const target = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + offset);
+      const clock = parseNaturalClock(m[2], m[3], m[4], m[5], m[6], implicit);
+      const res = buildRes(target.getFullYear(), target.getMonth() + 1, target.getDate(), clock, implicit, m[0]);
+      if (res) return res;
+    }
+
+    // 4. Weekday words (周五 / 本周五 / 下周三)
+    re = new RegExp(`(?<!每)(下下|下|本|这)?(?:周|星期|礼拜)([一二三四五六日天])(?:\\s*${NAT_CLOCK})?`);
+    m = s.match(re);
+    if (m) {
+      const prefix = m[1] || "";
+      const jsWd = CN_WEEKDAY_MAP[m[2]];
+      const targetMonIdx = jsWd === 0 ? 6 : jsWd - 1;
+      const todayJs = nowDate.getDay();
+      const todayMonIdx = todayJs === 0 ? 6 : todayJs - 1;
+      const weekMonday = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - todayMonIdx);
+      let target;
+      if (prefix === "下下") {
+        target = new Date(weekMonday.getFullYear(), weekMonday.getMonth(), weekMonday.getDate() + 14 + targetMonIdx);
+      } else if (prefix === "下") {
+        target = new Date(weekMonday.getFullYear(), weekMonday.getMonth(), weekMonday.getDate() + 7 + targetMonIdx);
+      } else if (prefix === "本" || prefix === "这") {
+        target = new Date(weekMonday.getFullYear(), weekMonday.getMonth(), weekMonday.getDate() + targetMonIdx);
+      } else {
+        const delta = (targetMonIdx - todayMonIdx + 7) % 7;
+        target = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + delta);
+      }
+      const clock = parseNaturalClock(m[3], m[4], m[5], m[6], m[7]);
+      const res = buildRes(target.getFullYear(), target.getMonth() + 1, target.getDate(), clock, "", m[0]);
+      if (res) return res;
+    }
+
+    // 5. Numeric M.D / M/D
+    re = new RegExp(`(?<![\\d.第vV])(1[0-2]|0?[1-9])\\s*[./-]\\s*([0-3]?\\d)(?![\\d.章节点题分%元])(?:\\s*${NAT_CLOCK})?`, "g");
+    for (const match of s.matchAll(re)) {
+      const mo = Number(match[1]);
+      const dy = Number(match[2]);
+      const y = rollYear(mo, dy);
+      if (y) {
+        const clock = parseNaturalClock(match[3], match[4], match[5], match[6], match[7]);
+        const res = buildRes(y, mo, dy, clock, "", match[0]);
+        if (res) return res;
+      }
+    }
+
+    // 6. Standalone clock with explicit period (e.g., 下午5点交报告)
+    re = new RegExp(`(${NAT_PERIOD})\\s*(?:(\\d{1,2})\\s*[:：]\\s*(\\d{1,2})|(\\d{1,2}|十二|十一|[一二两三四五六七八九十零])\\s*[点時时]\\s*(半|一刻|三刻|\\d{1,2}\\s*分?)?)`);
+    m = s.match(re);
+    if (m) {
+      const clock = parseNaturalClock(m[1], m[2], m[3], m[4], m[5]);
+      if (clock) {
+        return buildRes(nowDate.getFullYear(), nowDate.getMonth() + 1, nowDate.getDate(), clock, "", m[0]);
+      }
+    }
+
+    return null;
+  }
+
+  function updateQuickAutoDeadlinePreview() {
+    const hintEl = $("quick-auto-deadline-hint");
+    const textEl = $("quick-auto-deadline-text");
+    const deadlineEl = $("quick-deadline");
+    if (quickDeadlineManual) return;
+
+    const title = $("quick-title").value;
+    const parsed = extractNaturalDeadline(title);
+    if (parsed) {
+      deadlineEl.value = parsed.localVal;
+      textEl.textContent = `已自动识别截止时间：${parsed.displayText}（来自「${parsed.matched}」）`;
+      hintEl.classList.remove("hidden");
+      quickAutoMatched = true;
+      quickUserClearedAuto = false;
+    } else if (quickAutoMatched) {
+      deadlineEl.value = "";
+      hintEl.classList.add("hidden");
+      quickAutoMatched = false;
+    }
+  }
+
   function openModal(id) {
     const m = $(id);
     if (!m) return;
@@ -112,8 +300,197 @@
   function closeModal(id) {
     const m = $(id);
     if (!m) return;
+    const wasOpen = m.classList.contains("open");
     m.classList.remove("open");
     m.setAttribute("aria-hidden", "true");
+    if (id === "help-modal" && wasOpen) {
+      acknowledgeCurrentVersionIfNeeded();
+    }
+  }
+
+  function acknowledgeCurrentVersionIfNeeded() {
+    if (!appState || !appState.app_version) return;
+    if (appState.meta.last_seen_version === appState.app_version) return;
+    appState.meta.last_seen_version = appState.app_version;
+    api("/api/meta/ack-version", { method: "POST", body: {} }).catch(() => {});
+  }
+
+  function switchHelpTab(tabName) {
+    activeHelpTab = tabName === "changelog" ? "changelog" : "guide";
+    document.querySelectorAll(".help-tab").forEach((btn) => {
+      const active = btn.dataset.helpTab === activeHelpTab;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    $("help-panel-guide").classList.toggle("hidden", activeHelpTab !== "guide");
+    $("help-panel-changelog").classList.toggle("hidden", activeHelpTab !== "changelog");
+  }
+
+  function renderChangelogPanel(upgradeFromVersion = "") {
+    const noticeEl = $("help-upgrade-notice");
+    if (upgradeFromVersion && appState?.app_version) {
+      noticeEl.textContent = `已更新至 v${appState.app_version}（上一版本 v${upgradeFromVersion}），以下是本次更新内容：`;
+      noticeEl.classList.remove("hidden");
+    } else {
+      noticeEl.classList.add("hidden");
+    }
+
+    const remoteCard = $("help-remote-update-card");
+    const u = appState?.update_info || {};
+    remoteCard.textContent = "";
+    if (u.has_update && u.latest_version) {
+      const safeDlUrl = safeHttpUrl(u.exe_url || u.release_url);
+      const actions = [];
+      if (appState.can_self_update && u.exe_url) {
+        actions.push(
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-primary",
+            text: "一键自动更新",
+            onClick: () => triggerSelfUpdate(),
+          })
+        );
+      }
+      if (safeDlUrl) {
+        actions.push(
+          el("a", {
+            className: "btn btn-sm btn-secondary",
+            href: safeDlUrl,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: "前往下载新版 ↗",
+          })
+        );
+      }
+      remoteCard.appendChild(
+        el("div", { className: "remote-update-head" }, [
+          el("strong", { text: `发现可用新版本：v${u.latest_version}${u.release_name ? ` · ${u.release_name}` : ""}` }),
+          el("div", { className: "update-banner-actions" }, actions),
+        ])
+      );
+      if (u.release_notes) {
+        remoteCard.appendChild(el("pre", { className: "remote-update-notes", text: u.release_notes }));
+      }
+      remoteCard.classList.remove("hidden");
+    } else {
+      remoteCard.classList.add("hidden");
+    }
+
+    const listEl = $("changelog-list");
+    listEl.textContent = "";
+    const entries = Array.isArray(appState?.changelog) ? appState.changelog : [];
+    const curVer = appState?.app_version || "";
+    for (const entry of entries) {
+      const isCur = entry.version === curVer;
+      listEl.appendChild(
+        el("article", { className: `changelog-item${isCur ? " is-current" : ""}` }, [
+          el("div", { className: "changelog-head" }, [
+            el("span", { className: "changelog-ver", text: `v${entry.version}` }),
+            isCur ? el("span", { className: "badge badge-platform-done", text: "当前版本" }) : null,
+            entry.date ? el("span", { className: "changelog-date", text: entry.date }) : null,
+          ]),
+          entry.title ? el("div", { className: "changelog-title", text: entry.title }) : null,
+          el(
+            "ul",
+            { className: "changelog-bullets" },
+            (entry.items || []).map((line) => el("li", { text: line }))
+          ),
+        ])
+      );
+    }
+
+    const verLink = $("help-version-link");
+    if (verLink && curVer) {
+      verLink.textContent = `v${curVer} · GitHub 发布页 ↗`;
+    }
+  }
+
+  function openHelpModal(tabName = "guide", upgradeFromVersion = "") {
+    renderChangelogPanel(upgradeFromVersion);
+    switchHelpTab(tabName);
+    openModal("help-modal");
+  }
+
+  function renderUpdateBanner() {
+    const banner = $("update-banner");
+    const helpBtn = $("btn-help");
+    const u = appState?.update_info || {};
+    const hasUpdate = Boolean(u.has_update && u.latest_version);
+
+    if (helpBtn) {
+      helpBtn.classList.toggle("btn-has-update", hasUpdate);
+    }
+
+    if (!hasUpdate || updateBannerDismissed) {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    const titlePart = u.release_name && u.release_name !== `v${u.latest_version}` ? `（${u.release_name}）` : "";
+    $("update-banner-text").textContent = "";
+    $("update-banner-text").appendChild(el("strong", { text: `发现新版本 v${u.latest_version}` }));
+    $("update-banner-text").appendChild(
+      document.createTextNode(`${titlePart}，当前为 v${appState.app_version}。`)
+    );
+
+    const applyBtn = $("btn-update-apply");
+    const canAuto = Boolean(appState.can_self_update && u.exe_url);
+    applyBtn.classList.toggle("hidden", !canAuto);
+    applyBtn.disabled = appState.sync_job.status === "running" || Boolean(u.restarting);
+    applyBtn.textContent = u.restarting ? "正在重启更新..." : "一键自动更新";
+
+    const dlLink = $("btn-update-download");
+    const safeDl = safeHttpUrl(u.exe_url || u.release_url) || "https://github.com/sihaixian-pixel/yuketang-todo/releases";
+    dlLink.href = safeDl;
+
+    banner.classList.remove("hidden");
+  }
+
+  async function handleCheckUpdate() {
+    const btn = $("btn-check-update");
+    const statusEl = $("update-check-status");
+    btn.disabled = true;
+    statusEl.textContent = "正在检查...";
+    try {
+      const info = await api("/api/update-check");
+      if (appState) {
+        appState.update_info = info;
+        renderUpdateBanner();
+        renderChangelogPanel();
+      }
+      if (!info.ok) {
+        statusEl.textContent = info.error || "检查失败，请稍后重试";
+      } else if (info.has_update) {
+        statusEl.textContent = `发现新版 v${info.latest_version}`;
+        switchHelpTab("changelog");
+      } else {
+        statusEl.textContent = `已是最新版本（v${appState?.app_version || info.current_version}）`;
+      }
+    } catch (err) {
+      statusEl.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function triggerSelfUpdate() {
+    const u = appState?.update_info || {};
+    if (!u.exe_url) {
+      showToast("未找到单文件安装包链接，请点击「前往下载新版」");
+      return;
+    }
+    if (!window.confirm(`确定自动下载并升级到 v${u.latest_version} 吗？\n升级过程会保留本机 data/ 数据与登录态，下载完成后自动重启。`)) {
+      return;
+    }
+    try {
+      closeModal("help-modal");
+      userOpenedLogs = true;
+      await api("/api/update/apply", { method: "POST", body: { exe_url: u.exe_url } });
+      showToast("正在后台下载新版本，请查看右下角进度日志...");
+      await refreshState();
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 
   function isTaskVisibleBySettings(task) {
@@ -146,6 +523,7 @@
     $("btn-sync").textContent = busy ? "同步中..." : "一键同步";
 
     $("auth-banner").classList.toggle("hidden", !meta.auth_expired);
+    renderUpdateBanner();
 
     $("stat-pending").textContent = String(stats.pending);
     $("stat-urgent").textContent = String(stats.urgent_24h);
@@ -501,7 +879,13 @@
     $("log-status-dot").classList.toggle("running", job.status === "running");
     $("log-drawer-label").textContent =
       job.status === "running"
-        ? `正在执行：${job.action === "login:yuketang" ? "雨课堂扫码登录" : "同步长江雨课堂"}`
+        ? `正在执行：${
+            job.action === "login:yuketang"
+              ? "雨课堂扫码登录"
+              : job.action === "update:apply"
+                ? "下载并更新程序"
+                : "同步长江雨课堂"
+          }`
         : "同步日志";
     const out = $("log-output");
     out.textContent = job.logs.length > 0 ? job.logs.join("\n") : "暂无运行日志。";
@@ -527,6 +911,17 @@
       const prevRunning = appState?.sync_job?.status === "running";
       appState = await api("/api/state");
       renderAll();
+
+      if (!initialVersionCheckHandled && appState.app_version) {
+        initialVersionCheckHandled = true;
+        const lastSeen = String(appState.meta?.last_seen_version || "").trim();
+        if (!lastSeen) {
+          openHelpModal("guide", "");
+        } else if (lastSeen !== appState.app_version) {
+          openHelpModal("changelog", lastSeen);
+        }
+      }
+
       const nowRunning = appState.sync_job.status === "running";
       if (nowRunning && !pollTimer) {
         pollTimer = setInterval(refreshState, 1200);
@@ -538,6 +933,8 @@
             showToast(appState.sync_job.last_error);
           } else if (appState.sync_job.action === "login:yuketang") {
             showToast("长江雨课堂登录成功，会话已保存");
+          } else if (appState.sync_job.action === "update:apply") {
+            showToast("新版下载完成，正在自动替换并重启...");
           } else {
             showToast(appState.meta.last_sync_message || "同步已完成");
           }
@@ -777,7 +1174,17 @@
       userOpenedLogs = false;
       $("log-drawer").classList.add("hidden");
     });
-    $("btn-help").addEventListener("click", () => openModal("help-modal"));
+    $("btn-help").addEventListener("click", () => openHelpModal("guide", ""));
+    document.querySelectorAll(".help-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchHelpTab(btn.dataset.helpTab));
+    });
+    $("btn-check-update").addEventListener("click", handleCheckUpdate);
+    $("btn-update-notes").addEventListener("click", () => openHelpModal("changelog", ""));
+    $("btn-update-apply").addEventListener("click", triggerSelfUpdate);
+    $("btn-update-dismiss").addEventListener("click", () => {
+      updateBannerDismissed = true;
+      renderUpdateBanner();
+    });
     $("btn-settings").addEventListener("click", openSettingsModal);
     $("btn-manage-courses").addEventListener("click", openCoursesModal);
     $("btn-top-pick-courses").addEventListener("click", openCoursesModal);
@@ -815,9 +1222,9 @@
           method: "POST",
           body: { tracked_ids: Array.from(coursePickSelection) },
         });
-        showToast(`已更新统计科目：已选 ${res.tracked_count} / ${res.total_count} 门`);
-        closeModal("courses-modal");
         await refreshState();
+        closeModal("courses-modal");
+        showToast(`已更新统计科目：已选 ${res.tracked_count} / ${res.total_count} 门`);
       } catch (err) {
         showToast(err.message);
       }
@@ -878,6 +1285,27 @@
       }
     });
 
+    $("quick-title").addEventListener("input", () => {
+      updateQuickAutoDeadlinePreview();
+    });
+    $("quick-deadline").addEventListener("input", () => {
+      quickDeadlineManual = true;
+      quickAutoMatched = false;
+      $("quick-auto-deadline-hint").classList.add("hidden");
+    });
+    $("quick-deadline").addEventListener("change", () => {
+      quickDeadlineManual = true;
+      quickAutoMatched = false;
+      $("quick-auto-deadline-hint").classList.add("hidden");
+    });
+    $("btn-clear-auto-deadline").addEventListener("click", () => {
+      $("quick-deadline").value = "";
+      $("quick-auto-deadline-hint").classList.add("hidden");
+      quickDeadlineManual = false;
+      quickAutoMatched = false;
+      quickUserClearedAuto = true;
+    });
+
     $("quick-add-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const title = $("quick-title").value.trim();
@@ -894,10 +1322,15 @@
             course_name: cid ? "" : "其他任务",
             category,
             deadline,
+            auto_parse_deadline: !quickUserClearedAuto,
           },
         });
         $("quick-title").value = "";
         $("quick-deadline").value = "";
+        $("quick-auto-deadline-hint").classList.add("hidden");
+        quickDeadlineManual = false;
+        quickAutoMatched = false;
+        quickUserClearedAuto = false;
         showToast("已添加自定义任务");
         await refreshState();
       } catch (err) {
@@ -924,9 +1357,9 @@
           method: "PATCH",
           body: { reset_deadline: true },
         });
-        showToast("已恢复为雨课堂原始截止时间");
-        closeModal("edit-modal");
         await refreshState();
+        closeModal("edit-modal");
+        showToast("已恢复为雨课堂原始截止时间");
       } catch (err) {
         showToast(err.message);
       }
@@ -965,9 +1398,9 @@
       }
       try {
         await api(`/api/tasks/${encodeURIComponent(id)}`, { method: "PATCH", body });
-        showToast("修改已保存");
-        closeModal("edit-modal");
         await refreshState();
+        closeModal("edit-modal");
+        showToast("修改已保存");
       } catch (err) {
         showToast(err.message);
       }
@@ -988,9 +1421,9 @@
             auto_sync_interval_minutes: Number($("cfg-auto-interval").value || 0),
           },
         });
-        showToast("设置已保存");
-        closeModal("settings-modal");
         await refreshState();
+        closeModal("settings-modal");
+        showToast("设置已保存");
       } catch (err) {
         showToast(err.message);
       }

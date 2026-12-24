@@ -183,6 +183,245 @@ def parse_deadline(
     return None, text if len(text) <= 40 else NO_DEADLINE_TEXT
 
 
+_CN_WEEKDAY_MAP = {
+    "一": 0,
+    "二": 1,
+    "三": 2,
+    "四": 3,
+    "五": 4,
+    "六": 5,
+    "日": 6,
+    "天": 6,
+}
+
+_CN_HOUR_MAP = {
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+    "十一": 11,
+    "十二": 12,
+}
+
+_NAT_PERIOD_PAT = r"(?:凌晨|早上|早晨|上午|中午|下午|午后|傍晚|晚上|夜里|早|晚)"
+_NAT_CLOCK_PAT = (
+    r"(?:"
+    r"(?P<period>" + _NAT_PERIOD_PAT + r")?\s*"
+    r"(?:"
+    r"(?P<ch>\d{1,2})\s*[:：]\s*(?P<cm>\d{1,2})"
+    r"|(?P<zh>\d{1,2}|十二|十一|[一二两三四五六七八九十零])\s*[点時时]\s*(?P<zm>半|一刻|三刻|\d{1,2}\s*分?)?"
+    r")"
+    r")"
+)
+_NAT_FULL_DATE_RE = re.compile(
+    r"(?P<y>20\d{2})\s*[-/.年]\s*(?P<m>\d{1,2})\s*[-/.月]\s*(?P<d>\d{1,2})(?:\s*[日号])?"
+    r"(?:\s*" + _NAT_CLOCK_PAT + r")?"
+)
+_NAT_CN_MD_RE = re.compile(
+    r"(?P<m>\d{1,2})\s*月\s*(?P<d>\d{1,2})\s*[日号]"
+    r"(?:\s*" + _NAT_CLOCK_PAT + r")?"
+)
+_NAT_NUM_MD_RE = re.compile(
+    r"(?<![\d.第vV])(?P<m>1[0-2]|0?[1-9])\s*[./-]\s*(?P<d>[0-3]?\d)(?![\d.章节点题分%元])"
+    r"(?:\s*" + _NAT_CLOCK_PAT + r")?"
+)
+_NAT_REL_DAY_RE = re.compile(
+    r"(?P<rel>大后天|后天|后晚|明天|明日|明晚|明早|今天|今日|今晚|今早)"
+    r"(?:\s*" + _NAT_CLOCK_PAT + r")?"
+)
+_NAT_WEEKDAY_RE = re.compile(
+    r"(?<!每)(?P<wprefix>下下|下|本|这)?(?:周|星期|礼拜)(?P<wd>[一二三四五六日天])"
+    r"(?:\s*" + _NAT_CLOCK_PAT + r")?"
+)
+_NAT_STANDALONE_CLOCK_RE = re.compile(
+    r"(?P<period>" + _NAT_PERIOD_PAT + r")\s*"
+    r"(?:"
+    r"(?P<ch>\d{1,2})\s*[:：]\s*(?P<cm>\d{1,2})"
+    r"|(?P<zh>\d{1,2}|十二|十一|[一二两三四五六七八九十零])\s*[点時时]\s*(?P<zm>半|一刻|三刻|\d{1,2}\s*分?)?"
+    r")"
+)
+
+
+def _resolve_natural_clock(
+    m: re.Match[str],
+    implicit_period: str = "",
+) -> tuple[int, int] | None:
+    period = (m.groupdict().get("period") or implicit_period or "").strip()
+    ch = m.groupdict().get("ch")
+    cm = m.groupdict().get("cm")
+    zh = m.groupdict().get("zh")
+    zm = m.groupdict().get("zm")
+
+    if ch is not None and cm is not None:
+        hour = int(ch)
+        minute = int(cm)
+    elif zh is not None:
+        hour = int(zh) if zh.isdigit() else _CN_HOUR_MAP.get(zh, -1)
+        if zm is None or not zm.strip():
+            minute = 0
+        else:
+            zms = zm.strip().rstrip("分")
+            if zms == "半":
+                minute = 30
+            elif zms == "一刻":
+                minute = 15
+            elif zms == "三刻":
+                minute = 45
+            elif zms.isdigit():
+                minute = int(zms)
+            else:
+                return None
+    else:
+        return None
+
+    if period in {"下午", "午后", "傍晚", "晚上", "夜里", "晚"}:
+        if 1 <= hour <= 11:
+            hour += 12
+    elif period == "中午":
+        if 1 <= hour <= 5:
+            hour += 12
+    elif period == "凌晨":
+        if hour == 12:
+            hour = 0
+
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour, minute
+
+
+def extract_deadline_from_text(
+    text: str,
+    now: int | float | datetime | None = None,
+) -> tuple[int | None, str, str]:
+    """Extract natural-language Chinese/ISO deadline from free-form task title.
+
+    Returns (epoch_seconds, formatted_text, matched_phrase).
+    """
+    s = str(text or "").strip()
+    if not s:
+        return None, NO_DEADLINE_TEXT, ""
+
+    if now is None:
+        now_dt = datetime.now(LOCAL_TZ)
+    elif isinstance(now, datetime):
+        now_dt = now if now.tzinfo else now.replace(tzinfo=LOCAL_TZ)
+    else:
+        now_dt = datetime.fromtimestamp(float(now), tz=LOCAL_TZ)
+
+    def _finish(
+        target_date: datetime, m: re.Match[str], implicit_period: str = ""
+    ) -> tuple[int | None, str, str] | None:
+        clock = _resolve_natural_clock(m, implicit_period=implicit_period)
+        if clock is not None:
+            hour, minute = clock
+        elif implicit_period == "早":
+            hour, minute = 9, 0
+        else:
+            hour, minute = 23, 59
+        ts = _build_dt_ts(target_date.year, target_date.month, target_date.day, hour, minute, 0)
+        if ts is None:
+            return None
+        return ts, format_local_ts(ts), m.group(0).strip()
+
+    # 1. Full YYYY-MM-DD / YYYY年MM月DD日
+    m = _NAT_FULL_DATE_RE.search(s)
+    if m:
+        try:
+            d = datetime(int(m.group("y")), int(m.group("m")), int(m.group("d")), tzinfo=LOCAL_TZ)
+            res = _finish(d, m)
+            if res:
+                return res
+        except ValueError:
+            pass
+
+    # 2. Chinese M月D日 / M月D号
+    m = _NAT_CN_MD_RE.search(s)
+    if m:
+        mo, dy = int(m.group("m")), int(m.group("d"))
+        try:
+            d = datetime(now_dt.year, mo, dy, tzinfo=LOCAL_TZ)
+            if (now_dt.date() - d.date()).days > 180:
+                d = datetime(now_dt.year + 1, mo, dy, tzinfo=LOCAL_TZ)
+            res = _finish(d, m)
+            if res:
+                return res
+        except ValueError:
+            pass
+
+    # 3. Relative day words (今天/今晚/明天/明晚/后天/大后天)
+    m = _NAT_REL_DAY_RE.search(s)
+    if m:
+        rel = m.group("rel")
+        day_offset = 0
+        implicit = ""
+        if rel in {"今天", "今日", "今晚", "今早"}:
+            day_offset = 0
+        elif rel in {"明天", "明日", "明晚", "明早"}:
+            day_offset = 1
+        elif rel in {"后天", "后晚"}:
+            day_offset = 2
+        elif rel == "大后天":
+            day_offset = 3
+        if rel.endswith("晚"):
+            implicit = "晚"
+        elif rel.endswith("早"):
+            implicit = "早"
+        target_d = now_dt + timedelta(days=day_offset)
+        res = _finish(target_d, m, implicit_period=implicit)
+        if res:
+            return res
+
+    # 4. Weekday words (周五 / 本周五 / 下周三 / 星期天)
+    m = _NAT_WEEKDAY_RE.search(s)
+    if m:
+        prefix = m.group("wprefix") or ""
+        target_wd = _CN_WEEKDAY_MAP[m.group("wd")]
+        today_wd = now_dt.weekday()
+        week_monday = now_dt - timedelta(days=today_wd)
+        if prefix == "下下":
+            target_d = week_monday + timedelta(days=14 + target_wd)
+        elif prefix == "下":
+            target_d = week_monday + timedelta(days=7 + target_wd)
+        elif prefix in {"本", "这"}:
+            target_d = week_monday + timedelta(days=target_wd)
+        else:
+            delta = (target_wd - today_wd) % 7
+            target_d = now_dt + timedelta(days=delta)
+        res = _finish(target_d, m)
+        if res:
+            return res
+
+    # 5. Numeric M.D / M/D (e.g., 12.28晚10点前)
+    for m in _NAT_NUM_MD_RE.finditer(s):
+        mo, dy = int(m.group("m")), int(m.group("d"))
+        try:
+            d = datetime(now_dt.year, mo, dy, tzinfo=LOCAL_TZ)
+            if (now_dt.date() - d.date()).days > 180:
+                d = datetime(now_dt.year + 1, mo, dy, tzinfo=LOCAL_TZ)
+            res = _finish(d, m)
+            if res:
+                return res
+        except ValueError:
+            continue
+
+    # 6. Standalone clock with explicit period (e.g., 下午5点交报告 -> today)
+    m = _NAT_STANDALONE_CLOCK_RE.search(s)
+    if m:
+        res = _finish(now_dt, m)
+        if res:
+            return res
+
+    return None, NO_DEADLINE_TEXT, ""
+
+
 def _format_duration(seconds: int) -> str:
     seconds = max(0, int(seconds))
     days, rem = divmod(seconds, 86400)

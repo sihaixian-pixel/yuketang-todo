@@ -4,6 +4,7 @@ import threading
 
 from playwright.sync_api import sync_playwright
 
+from yuketang_todo import __version__
 from yuketang_todo.models import CourseMeta, TaskItem
 from yuketang_todo.server import create_server
 from yuketang_todo.storage import AppState, AppStorage
@@ -13,6 +14,7 @@ def test_frontend_renders_todos_escapes_xss_quick_adds_and_edits_deadline(tmp_pa
     st = AppStorage(tmp_path)
     st.save_state(
         AppState(
+            meta={"last_seen_version": __version__},
             courses={
                 "c1": CourseMeta(
                     classroom_id="c1",
@@ -106,6 +108,7 @@ def test_frontend_subject_selector_modal_filters_stats_and_tasks(tmp_path):
     st = AppStorage(tmp_path)
     st.save_state(
         AppState(
+            meta={"last_seen_version": __version__},
             courses={
                 "c1": CourseMeta(classroom_id="c1", course_name="有机化学", tracked=True),
                 "c2": CourseMeta(classroom_id="c2", course_name="大学物理", tracked=True),
@@ -161,27 +164,100 @@ def test_frontend_subject_selector_modal_filters_stats_and_tasks(tmp_path):
         srv.server_close()
 
 
-def test_frontend_help_modal_opens_shows_guide_and_closes(tmp_path):
+def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_banner(tmp_path):
     st = AppStorage(tmp_path)
-    srv = create_server(st, host="127.0.0.1", port=0, enable_scheduler=False)
+
+    def fake_update_check(_cur: str) -> dict:
+        return {
+            "ok": True,
+            "checked_at": "2026-12-24T22:00:00+08:00",
+            "current_version": __version__,
+            "latest_version": "0.3.0",
+            "has_update": True,
+            "release_name": "v0.3.0 测试新版",
+            "release_notes": "- 测试更新说明",
+            "release_url": "https://github.com/sihaixian-pixel/yuketang-todo/releases/tag/v0.3.0",
+            "published_at": "2026-12-25T10:00:00Z",
+            "exe_url": "https://github.com/sihaixian-pixel/yuketang-todo/releases/download/v0.3.0/YuketangTodo-Windows-x64.exe",
+            "exe_size": 52_000_000,
+            "zip_url": "",
+            "zip_size": 0,
+            "error": "",
+        }
+
+    srv = create_server(
+        st,
+        host="127.0.0.1",
+        port=0,
+        update_check_fn=fake_update_check,
+        enable_scheduler=False,
+    )
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(channel="msedge", headless=True)
             page = browser.new_page(viewport={"width": 1280, "height": 840})
+
+            # 1. First-ever open: auto-pops help modal on "使用说明" tab
             page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
-            page.click("#btn-help")
             page.wait_for_selector("#help-modal.open")
+            assert not page.locator("#help-panel-guide").is_hidden()
+            assert page.locator("#help-panel-changelog").is_hidden()
             text = page.locator("#help-modal").inner_text()
-            assert "快速上手" in text
-            assert "自动打勾" in text
-            assert "选择科目" in text
-            assert "手动修改" in text
-            assert "data/" in text
+            assert "快速上手" in text and "自然语言" in text and "data/" in text
+
+            # Check update button inside modal pulls fake v0.3.0 and switches to changelog + shows update banner
+            page.click("#btn-check-update")
+            page.wait_for_selector("#update-banner:not(.hidden)")
+            assert "v0.3.0" in page.locator("#update-banner").inner_text()
+            assert not page.locator("#help-panel-changelog").is_hidden()
+
+            # Close help modal -> acks version; reload must NOT auto-pop again
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#help-modal.open", state="hidden")
+            page.wait_for_timeout(150)
+            assert st.load_state().meta["last_seen_version"] == __version__
+
+            page.reload(wait_until="networkidle")
+            page.wait_for_timeout(200)
+            assert page.locator("#help-modal.open").count() == 0
+
+            # 2. Natural-language deadline preview in quick-add bar
+            page.fill("#quick-title", "明天下午5点交有机化学实验报告")
+            page.wait_for_selector("#quick-auto-deadline-hint:not(.hidden)")
+            dl_val = page.locator("#quick-deadline").input_value()
+            assert dl_val.endswith("T17:00")
+            page.click("#quick-add-btn")
+            page.wait_for_selector("text=明天下午5点交有机化学实验报告")
+
+            # Verify clearing auto-detected deadline prevents backend auto-fill
+            page.fill("#quick-title", "明天上午10点去图书馆")
+            page.wait_for_selector("#quick-auto-deadline-hint:not(.hidden)")
+            page.click("#btn-clear-auto-deadline")
+            assert page.locator("#quick-deadline").input_value() == ""
+            page.click("#quick-add-btn")
+            page.wait_for_selector("text=明天上午10点去图书馆")
+
+            # 3. Simulate version upgrade (0.1.1 -> 0.2.0): reload auto-pops directly on "更新日志" tab
+            st.mutate_state(
+                lambda s: s.meta.__setitem__("last_seen_version", "0.1.1"),
+                regenerate_todo_md=False,
+            )
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#help-modal.open")
+            assert not page.locator("#help-panel-changelog").is_hidden()
+            assert not page.locator("#help-upgrade-notice").is_hidden()
+            assert f"v{__version__}" in page.locator("#help-upgrade-notice").inner_text()
             page.keyboard.press("Escape")
             page.wait_for_selector("#help-modal.open", state="hidden")
             browser.close()
+
+        reloaded = st.load_state()
+        t_with_dl = next(t for t in reloaded.tasks if t.title == "明天下午5点交有机化学实验报告")
+        assert t_with_dl.deadline_ts is not None and t_with_dl.deadline_text.endswith("17:00")
+        t_cleared = next(t for t in reloaded.tasks if t.title == "明天上午10点去图书馆")
+        assert t_cleared.deadline_ts is None
     finally:
         srv.shutdown()
         srv.server_close()

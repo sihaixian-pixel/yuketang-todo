@@ -63,6 +63,7 @@ def _default_meta() -> dict[str, Any]:
         "last_sync_message": "",
         "warnings": [],
         "debug_file": "",
+        "last_seen_version": "",
     }
 
 
