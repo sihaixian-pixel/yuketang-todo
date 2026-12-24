@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Target directory: `C:\Users\sinzhilin\.gemini\antigravity\scratch\yuketang-todo`, Windows 10/11 (64-bit), Python 3.13 + `uv` + Microsoft Edge.
+- Target directory: `<project-root>`, Windows 10/11 (64-bit), Python 3.13 + `uv` + Microsoft Edge.
 - Default platform URL: `https://changjiang.yuketang.cn` (editable in Settings); Yuketang only in v1 (no Zhihuishu or other platforms).
 - Bind strictly to `127.0.0.1` (default port `8770`); no cloud backend, no external telemetry, all runtime data under `data/` (gitignored).
 - Strictly read-only toward Yuketang; never bypass login/CAPTCHA/anti-bot checks; never leak Cookie/Token/Session/Password/Secret into `todo.md`, exports, or `data/debug/yuketang_raw.json`.

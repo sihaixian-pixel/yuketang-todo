@@ -366,6 +366,9 @@ def create_server(
             if path in {"/", "/index.html"}:
                 self._serve_static("index.html")
                 return
+            if path == "/favicon.ico":
+                self._serve_static("favicon.ico")
+                return
             if path.startswith("/static/"):
                 self._serve_static(path[len("/static/") :])
                 return

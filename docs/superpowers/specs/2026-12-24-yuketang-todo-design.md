@@ -1,7 +1,7 @@
 # 长江雨课堂学习待办看板（Yuketang To-Do）设计文档
 
 > 日期：2026-12-24  
-> 目标项目目录：`C:\Users\sinzhilin\.gemini\antigravity\scratch\yuketang-todo`  
+> 目标项目目录：`<project-root>`  
 > 说明：已通过内部工程评审并补全状态机、去重、往期课程过滤、进度口径与后台同步异常处理规则；文档中已区分「用户确认的需求」与「设计方默认决策」。
 
 ---
