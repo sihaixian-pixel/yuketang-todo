@@ -37,16 +37,20 @@ jobs:
         shell: pwsh
         run: ./build.ps1
 
-      - name: Upload portable archive artifact
+      - name: Upload portable artifacts
         uses: actions/upload-artifact@v4
         with:
           name: YuketangTodo-Windows-x64
-          path: dist/YuketangTodo-Windows-x64.zip
+          path: |
+            dist/YuketangTodo-Windows-x64.exe
+            dist/YuketangTodo-Windows-x64.zip
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/YuketangTodo-Windows-x64.zip
+          files: |
+            dist/YuketangTodo-Windows-x64.exe
+            dist/YuketangTodo-Windows-x64.zip
           generate_release_notes: true
