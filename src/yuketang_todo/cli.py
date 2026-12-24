@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.request
 import webbrowser
 from pathlib import Path
 
+from . import __version__
 from .browser import open_for_login
 from .models import compute_urgency, sort_tasks
 from .server import create_server, run_sync_once
@@ -63,13 +66,72 @@ def _open_browser_url(url: str) -> None:
     webbrowser.open(url)
 
 
-def _is_server_alive(url: str) -> bool:
+def _inspect_running_server(url: str, timeout: float = 1.5) -> tuple[bool, str]:
+    """Return (alive, app_version) for a local server without using system proxies."""
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"{url}/api/state", timeout=1.5) as resp:
-            return resp.status == 200
+        with opener.open(f"{url}/api/state", timeout=timeout) as resp:
+            if resp.status != 200:
+                return False, ""
+            raw = resp.read().decode("utf-8", errors="ignore")
+            try:
+                data = json.loads(raw)
+                ver = str(data.get("app_version") or "").strip() if isinstance(data, dict) else ""
+            except (json.JSONDecodeError, ValueError, TypeError):
+                ver = ""
+            return True, ver
     except Exception:
-        return False
+        return False, ""
+
+
+def _is_server_alive(url: str) -> bool:
+    alive, _ = _inspect_running_server(url)
+    return alive
+
+
+def _request_server_shutdown(url: str, wait_timeout: float = 5.0) -> bool:
+    """Ask a stale local server instance to exit and wait for the port to close."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"{url}/api/shutdown",
+            data=b"{}",
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with opener.open(req, timeout=2.0):
+            pass
+    except Exception:
+        pass
+
+    deadline = time.monotonic() + max(0.5, wait_timeout)
+    while time.monotonic() < deadline:
+        if not _is_server_alive(url):
+            time.sleep(0.12)
+            return True
+        time.sleep(0.15)
+    return not _is_server_alive(url)
+
+
+def _handle_existing_server(existing_url: str, target_version: str = __version__) -> str:
+    """Inspect existing server on target port.
+
+    Returns:
+        - "none": no server running
+        - "reuse": same-version server is already running
+        - "replaced": older/mismatched server was stopped cleanly
+        - "stale_busy": mismatched server refused to stop in time
+    """
+    alive, running_ver = _inspect_running_server(existing_url)
+    if not alive:
+        return "none"
+    if running_ver == target_version:
+        return "reuse"
+    old_label = f"v{running_ver}" if running_ver else "旧版本（<0.2.0）"
+    print(f"检测到后台正在运行 {old_label} 服务，正在自动切换为 v{target_version}...")
+    if _request_server_shutdown(existing_url):
+        return "replaced"
+    return "stale_busy"
 
 
 def _resolve_root_dir() -> Path:
@@ -213,20 +275,25 @@ def main(argv: list[str] | None = None) -> int:
         bind_host = host if host is not None else str(cfg.get("server_host") or "127.0.0.1")
         bind_port = port if port is not None else int(cfg.get("server_port") or 8770)
         existing_url = f"http://{bind_host}:{bind_port}"
-        if _is_server_alive(existing_url):
-            print(f"雨课堂学习待办已在运行，正在为你打开窗口：{existing_url}")
+        existing_status = _handle_existing_server(existing_url, target_version=__version__)
+        if existing_status == "reuse":
+            print(f"雨课堂学习待办 v{__version__} 已在运行，正在为你打开窗口：{existing_url}")
             if not no_browser:
                 _open_browser_url(existing_url)
             return 0
         try:
             server = create_server(storage, host=bind_host, port=bind_port)
         except OSError:
-            if _is_server_alive(existing_url):
-                print(f"雨课堂学习待办已在运行，正在为你打开窗口：{existing_url}")
+            retry_status = _handle_existing_server(existing_url, target_version=__version__)
+            if retry_status == "reuse":
+                print(f"雨课堂学习待办 v{__version__} 已在运行，正在为你打开窗口：{existing_url}")
                 if not no_browser:
                     _open_browser_url(existing_url)
                 return 0
-            raise
+            if retry_status == "replaced":
+                server = create_server(storage, host=bind_host, port=bind_port)
+            else:
+                raise
 
         actual_host, actual_port = server.server_address[0], server.server_address[1]
         url = f"http://{actual_host}:{actual_port}"

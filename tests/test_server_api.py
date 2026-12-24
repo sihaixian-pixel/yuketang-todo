@@ -6,6 +6,7 @@ import time
 import urllib.error
 import urllib.request
 
+from yuketang_todo import __version__
 from yuketang_todo.models import CourseMeta, TaskItem
 from yuketang_todo.server import create_server
 from yuketang_todo.storage import AppStorage
@@ -289,14 +290,14 @@ def test_task_auto_deadline_extraction_and_version_ack_and_update_check(tmp_path
         # State exposes app_version and changelog; ack-version persists last_seen_version
         _, sraw = _req(f"{base}/api/state")
         sp = json.loads(sraw)
-        assert sp["app_version"] == "0.2.0"
-        assert len(sp["changelog"]) >= 3
+        assert sp["app_version"] == __version__
+        assert len(sp["changelog"]) >= 4
         assert sp["meta"].get("last_seen_version", "") == ""
 
         code, raw = _req(f"{base}/api/meta/ack-version", "POST", {})
         assert code == 200
-        assert json.loads(raw)["last_seen_version"] == "0.2.0"
-        assert st.load_state().meta["last_seen_version"] == "0.2.0"
+        assert json.loads(raw)["last_seen_version"] == __version__
+        assert st.load_state().meta["last_seen_version"] == __version__
     finally:
         srv.shutdown()
         srv.server_close()

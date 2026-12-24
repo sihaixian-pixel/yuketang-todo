@@ -10,6 +10,15 @@ from yuketang_todo.server import create_server
 from yuketang_todo.storage import AppState, AppStorage
 
 
+def _launch_browser(p):
+    for ch in ("msedge", "chrome", None):
+        try:
+            return p.chromium.launch(headless=True, **({"channel": ch} if ch else {}))
+        except Exception:
+            continue
+    raise RuntimeError("No Chromium/Edge/Chrome browser available for Playwright tests")
+
+
 def test_frontend_renders_todos_escapes_xss_quick_adds_and_edits_deadline(tmp_path):
     st = AppStorage(tmp_path)
     st.save_state(
@@ -56,10 +65,14 @@ def test_frontend_renders_todos_escapes_xss_quick_adds_and_edits_deadline(tmp_pa
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = _launch_browser(p)
             page = browser.new_page(viewport={"width": 1280, "height": 840})
             page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
             page.wait_for_selector(".task-card")
+
+            # Zero horizontal overflow on desktop viewport
+            overflow = page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+            assert overflow <= 0
 
             # XSS payload must NOT execute and literal tags render escaped
             assert page.evaluate("() => Boolean(window.__xss)") is False
@@ -142,7 +155,7 @@ def test_frontend_subject_selector_modal_filters_stats_and_tasks(tmp_path):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = _launch_browser(p)
             page = browser.new_page(viewport={"width": 1280, "height": 840})
             page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
             page.wait_for_selector('.task-card[data-id="ykt:2"]')
@@ -196,7 +209,7 @@ def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_bann
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = _launch_browser(p)
             page = browser.new_page(viewport={"width": 1280, "height": 840})
 
             # 1. First-ever open: auto-pops help modal on "使用说明" tab
@@ -206,6 +219,12 @@ def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_bann
             assert page.locator("#help-panel-changelog").is_hidden()
             text = page.locator("#help-modal").inner_text()
             assert "快速上手" in text and "自然语言" in text and "data/" in text
+
+            # Verify inline <strong> inside .help-card p stays inline (not display: block)
+            strong_display = page.evaluate(
+                "() => getComputedStyle(document.querySelector('.help-card p strong')).display"
+            )
+            assert strong_display == "inline"
 
             # Check update button inside modal pulls fake v0.3.0 and switches to changelog + shows update banner
             page.click("#btn-check-update")
@@ -239,7 +258,7 @@ def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_bann
             page.click("#quick-add-btn")
             page.wait_for_selector("text=明天上午10点去图书馆")
 
-            # 3. Simulate version upgrade (0.1.1 -> 0.2.0): reload auto-pops directly on "更新日志" tab
+            # 3. Simulate version upgrade (0.1.1 -> current): reload auto-pops directly on "更新日志" tab
             st.mutate_state(
                 lambda s: s.meta.__setitem__("last_seen_version", "0.1.1"),
                 regenerate_todo_md=False,
@@ -251,6 +270,33 @@ def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_bann
             assert f"v{__version__}" in page.locator("#help-upgrade-notice").inner_text()
             page.keyboard.press("Escape")
             page.wait_for_selector("#help-modal.open", state="hidden")
+
+            # 4. Simulate legacy pre-0.2.0 user upgrade (last_seen_version == "" with existing tasks)
+            st.mutate_state(
+                lambda s: s.meta.__setitem__("last_seen_version", ""),
+                regenerate_todo_md=False,
+            )
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#help-modal.open")
+            assert not page.locator("#help-panel-changelog").is_hidden()
+            assert not page.locator("#help-upgrade-notice").is_hidden()
+            assert f"v{__version__}" in page.locator("#help-upgrade-notice").inner_text()
+
+            # 5. If /api/update-check returns 404 (stale backend), show clear Chinese guidance instead of "Not found"
+            page.route(
+                "**/api/update-check",
+                lambda route: route.fulfill(
+                    status=404,
+                    content_type="application/json",
+                    body='{"error":"Not found"}',
+                ),
+            )
+            page.click("#btn-check-update")
+            page.wait_for_selector("#update-check-status.is-error")
+            status_text = page.locator("#update-check-status").inner_text()
+            assert "Not found" not in status_text
+            assert "旧版本服务" in status_text
+
             browser.close()
 
         reloaded = st.load_state()

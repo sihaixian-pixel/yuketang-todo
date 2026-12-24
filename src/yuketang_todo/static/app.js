@@ -20,6 +20,9 @@
   let coursePickSelection = new Set();
   let coursePickQuery = "";
   let initialVersionCheckHandled = false;
+  let loadedAppVersion = "";
+  let startupUpdatePolled = false;
+  let currentUpgradeFrom = "";
   let updateBannerDismissed = false;
   let activeHelpTab = "guide";
   let quickDeadlineManual = false;
@@ -80,7 +83,9 @@
     const resp = await fetch(path, opts);
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.error || `请求失败 (${resp.status})`);
+      const err = new Error(data.error || `请求失败 (${resp.status})`);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -326,10 +331,28 @@
     $("help-panel-changelog").classList.toggle("hidden", activeHelpTab !== "changelog");
   }
 
-  function renderChangelogPanel(upgradeFromVersion = "") {
+  function setUpdateCheckStatus(text, tone = "") {
+    const statusEl = $("update-check-status");
+    if (!statusEl) return;
+    statusEl.textContent = text || "";
+    statusEl.className = "update-status-pill";
+    if (!text) {
+      statusEl.classList.add("hidden");
+      return;
+    }
+    if (tone) statusEl.classList.add(`is-${tone}`);
+  }
+
+  function renderChangelogPanel(upgradeFromVersion = null) {
+    if (upgradeFromVersion !== null) {
+      currentUpgradeFrom = upgradeFromVersion;
+    }
     const noticeEl = $("help-upgrade-notice");
-    if (upgradeFromVersion && appState?.app_version) {
-      noticeEl.textContent = `已更新至 v${appState.app_version}（上一版本 v${upgradeFromVersion}），以下是本次更新内容：`;
+    if (currentUpgradeFrom === "legacy" && appState?.app_version) {
+      noticeEl.textContent = `欢迎升级至 v${appState.app_version}！以下是本版本的重点更新内容：`;
+      noticeEl.classList.remove("hidden");
+    } else if (currentUpgradeFrom && appState?.app_version) {
+      noticeEl.textContent = `已从 v${currentUpgradeFrom} 更新至 v${appState.app_version}，以下是本版本的重点更新内容：`;
       noticeEl.classList.remove("hidden");
     } else {
       noticeEl.classList.add("hidden");
@@ -364,7 +387,7 @@
       }
       remoteCard.appendChild(
         el("div", { className: "remote-update-head" }, [
-          el("strong", { text: `发现可用新版本：v${u.latest_version}${u.release_name ? ` · ${u.release_name}` : ""}` }),
+          el("strong", { text: `发现可用新版本：v${u.latest_version}${u.release_name && u.release_name !== `v${u.latest_version}` ? ` · ${u.release_name}` : ""}` }),
           el("div", { className: "update-banner-actions" }, actions),
         ])
       );
@@ -380,28 +403,41 @@
     listEl.textContent = "";
     const entries = Array.isArray(appState?.changelog) ? appState.changelog : [];
     const curVer = appState?.app_version || "";
-    for (const entry of entries) {
-      const isCur = entry.version === curVer;
+    if (entries.length === 0) {
       listEl.appendChild(
-        el("article", { className: `changelog-item${isCur ? " is-current" : ""}` }, [
-          el("div", { className: "changelog-head" }, [
-            el("span", { className: "changelog-ver", text: `v${entry.version}` }),
-            isCur ? el("span", { className: "badge badge-platform-done", text: "当前版本" }) : null,
-            entry.date ? el("span", { className: "changelog-date", text: entry.date }) : null,
-          ]),
-          entry.title ? el("div", { className: "changelog-title", text: entry.title }) : null,
-          el(
-            "ul",
-            { className: "changelog-bullets" },
-            (entry.items || []).map((line) => el("li", { text: line }))
-          ),
-        ])
+        el("div", {
+          className: "changelog-empty",
+          text: appState && !curVer
+            ? "当前后台仍在运行旧版本服务，未能读取更新日志。请点击右上角「退出」后重新启动软件。"
+            : "暂无更新日志记录。",
+        })
       );
+    } else {
+      for (const entry of entries) {
+        const isCur = entry.version === curVer;
+        listEl.appendChild(
+          el("article", { className: `changelog-item${isCur ? " is-current" : ""}` }, [
+            el("div", { className: "changelog-head" }, [
+              el("div", { className: "changelog-head-left" }, [
+                el("span", { className: "changelog-ver", text: `v${entry.version}` }),
+                isCur ? el("span", { className: "badge badge-platform-done", text: "当前版本" }) : null,
+              ]),
+              entry.date ? el("span", { className: "changelog-date", text: entry.date }) : null,
+            ]),
+            entry.title ? el("div", { className: "changelog-title", text: entry.title }) : null,
+            el(
+              "ul",
+              { className: "changelog-bullets" },
+              (entry.items || []).map((line) => el("li", { text: line }))
+            ),
+          ])
+        );
+      }
     }
 
     const verLink = $("help-version-link");
-    if (verLink && curVer) {
-      verLink.textContent = `v${curVer} · GitHub 发布页 ↗`;
+    if (verLink) {
+      verLink.textContent = curVer ? `v${curVer} · GitHub 发布页 ↗` : "GitHub 发布页 ↗";
     }
   }
 
@@ -414,11 +450,15 @@
   function renderUpdateBanner() {
     const banner = $("update-banner");
     const helpBtn = $("btn-help");
+    const changelogTab = document.querySelector('.help-tab[data-help-tab="changelog"]');
     const u = appState?.update_info || {};
     const hasUpdate = Boolean(u.has_update && u.latest_version);
 
     if (helpBtn) {
       helpBtn.classList.toggle("btn-has-update", hasUpdate);
+    }
+    if (changelogTab) {
+      changelogTab.classList.toggle("has-dot", hasUpdate);
     }
 
     if (!hasUpdate || updateBannerDismissed) {
@@ -448,9 +488,9 @@
 
   async function handleCheckUpdate() {
     const btn = $("btn-check-update");
-    const statusEl = $("update-check-status");
     btn.disabled = true;
-    statusEl.textContent = "正在检查...";
+    btn.classList.add("is-loading");
+    setUpdateCheckStatus("正在检查更新...", "checking");
     try {
       const info = await api("/api/update-check");
       if (appState) {
@@ -459,17 +499,22 @@
         renderChangelogPanel();
       }
       if (!info.ok) {
-        statusEl.textContent = info.error || "检查失败，请稍后重试";
+        setUpdateCheckStatus(info.error || "检查失败，请稍后重试", "error");
       } else if (info.has_update) {
-        statusEl.textContent = `发现新版 v${info.latest_version}`;
+        setUpdateCheckStatus(`发现新版本 v${info.latest_version}`, "update");
         switchHelpTab("changelog");
       } else {
-        statusEl.textContent = `已是最新版本（v${appState?.app_version || info.current_version}）`;
+        setUpdateCheckStatus(`已是最新版本 v${appState?.app_version || info.current_version}`, "ok");
       }
     } catch (err) {
-      statusEl.textContent = err.message;
+      if (err && (err.status === 404 || /not found/i.test(String(err.message || "")))) {
+        setUpdateCheckStatus("后台仍在运行旧版本服务，请先点右上角「退出」再重开", "error");
+      } else {
+        setUpdateCheckStatus(err?.message || "检查更新失败，请稍后重试", "error");
+      }
     } finally {
       btn.disabled = false;
+      btn.classList.remove("is-loading");
     }
   }
 
@@ -519,8 +564,15 @@
 
     const busy = sync_job.status === "running";
     $("btn-login").disabled = busy;
-    $("btn-sync").disabled = busy;
-    $("btn-sync").textContent = busy ? "同步中..." : "一键同步";
+    const syncBtn = $("btn-sync");
+    syncBtn.disabled = busy;
+    syncBtn.classList.toggle("is-busy", busy);
+    const syncLabel = syncBtn.querySelector(".btn-label");
+    if (syncLabel) {
+      syncLabel.textContent = busy ? "同步中..." : "一键同步";
+    } else {
+      syncBtn.textContent = busy ? "同步中..." : "一键同步";
+    }
 
     $("auth-banner").classList.toggle("hidden", !meta.auth_expired);
     renderUpdateBanner();
@@ -550,8 +602,15 @@
     if (showVideoEl) showVideoEl.checked = Boolean(appState.config.include_video_tasks);
 
     const warnStrip = $("warning-strip");
+    const warnings = [];
+    if (!appState.app_version) {
+      warnings.push("检测到后台仍在运行旧版本服务，请点击右上角「退出」后重新启动软件以启用更新日志与检查更新功能");
+    }
     if (Array.isArray(meta.warnings) && meta.warnings.length > 0) {
-      warnStrip.textContent = `同步提示：${meta.warnings.join("；")}`;
+      warnings.push(...meta.warnings);
+    }
+    if (warnings.length > 0) {
+      warnStrip.textContent = `提示：${warnings.join("；")}`;
       warnStrip.classList.remove("hidden");
     } else {
       warnStrip.classList.add("hidden");
@@ -909,17 +968,46 @@
   async function refreshState() {
     try {
       const prevRunning = appState?.sync_job?.status === "running";
-      appState = await api("/api/state");
+      const nextState = await api("/api/state");
+      if (loadedAppVersion && nextState.app_version && loadedAppVersion !== nextState.app_version) {
+        window.location.reload();
+        return;
+      }
+      if (nextState.app_version) {
+        loadedAppVersion = nextState.app_version;
+      }
+      appState = nextState;
       renderAll();
 
       if (!initialVersionCheckHandled && appState.app_version) {
         initialVersionCheckHandled = true;
         const lastSeen = String(appState.meta?.last_seen_version || "").trim();
+        const hasExistingData =
+          (Array.isArray(appState.courses) && appState.courses.length > 0) ||
+          (Array.isArray(appState.tasks) && appState.tasks.length > 0) ||
+          Boolean(appState.meta?.last_sync_at);
         if (!lastSeen) {
-          openHelpModal("guide", "");
+          if (hasExistingData) {
+            openHelpModal("changelog", "legacy");
+          } else {
+            openHelpModal("guide", "");
+          }
         } else if (lastSeen !== appState.app_version) {
           openHelpModal("changelog", lastSeen);
         }
+      }
+
+      if (
+        !startupUpdatePolled &&
+        appState.app_version &&
+        !appState.update_info?.checked_at
+      ) {
+        startupUpdatePolled = true;
+        setTimeout(() => {
+          if (appState && appState.sync_job.status === "idle") {
+            refreshState();
+          }
+        }, 3500);
       }
 
       const nowRunning = appState.sync_job.status === "running";

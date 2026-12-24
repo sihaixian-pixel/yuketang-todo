@@ -17,8 +17,24 @@ from .models import now_iso, sanitize_http_url
 GITHUB_REPO = "sihaixian-pixel/yuketang-todo"
 RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+RELEASES_LATEST_WEB_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+_TAG_PATH_RE = re.compile(rf"/{re.escape(GITHUB_REPO)}/releases/tag/([^/?#]+)")
+_ASSET_HREF_RE = re.compile(
+    rf"https?://github\.com/{re.escape(GITHUB_REPO)}/releases/download/[^\"'\s<>]+|/{re.escape(GITHUB_REPO)}/releases/download/[^\"'\s<>]+"
+)
 
 CHANGELOG: list[dict[str, Any]] = [
+    {
+        "version": "0.2.1",
+        "date": "2026-12-24",
+        "title": "全面重构界面视觉、修复检查更新 Not found 与升级弹窗触发",
+        "items": [
+            "全面重构主看板、侧边栏、任务卡片、设置开关与「使用说明与更新日志」弹窗 UI：优化视觉层级与自定义细滚动条，修复「不会被平台覆盖」异常换行、顶栏状态过早截断与底部横向滚动条问题。",
+            "修复升级后点击「检查更新」显示 Not found 的问题：启动新版时自动检测并平滑替换后台残留的旧版本服务进程，前端检测到旧后端时也给出明确的中文操作提示。",
+            "升级更新检查容错能力：GitHub API 触发频率限制（403）或异常时自动回退至发布页直连解析，并将网络错误统一转为清晰中文提示。",
+            "修复老版本（如 v0.1.x）升级到新版后首次打开未弹出更新日志的问题：自动识别已有课程/任务数据的老用户并在升级后直接展示「更新日志」页，同时为静态资源添加版本防缓存参数。",
+        ],
+    },
     {
         "version": "0.2.0",
         "date": "2026-12-24",
@@ -128,12 +144,88 @@ def _default_json_fetcher(url: str, timeout: float = 5.0, user_agent: str = "yuk
         return data if isinstance(data, dict) else {}
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fetch_latest_release_via_web(timeout: float = 5.0, user_agent: str = "yuketang-todo") -> dict[str, Any]:
+    """Fallback when GitHub REST API is rate-limited (403) or unavailable.
+
+    Resolves the public /releases/latest redirect to discover the latest tag without
+    consuming API quota, then reads /releases/expanded_assets/<tag> to locate download assets.
+    """
+    no_redirect_opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(
+        RELEASES_LATEST_WEB_URL,
+        method="HEAD",
+        headers={"User-Agent": user_agent},
+    )
+    location = ""
+    try:
+        with no_redirect_opener.open(req, timeout=timeout) as resp:
+            location = str(resp.headers.get("Location") or resp.geturl() or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code in {301, 302, 303, 307, 308}:
+            location = str(exc.headers.get("Location") or "")
+        else:
+            raise
+
+    m = _TAG_PATH_RE.search(location)
+    if not m:
+        return {}
+    tag_name = m.group(1).strip()
+    html_url = f"https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}"
+
+    assets: list[dict[str, Any]] = []
+    expanded_url = f"https://github.com/{GITHUB_REPO}/releases/expanded_assets/{tag_name}"
+    try:
+        asset_req = urllib.request.Request(expanded_url, headers={"User-Agent": user_agent})
+        with urllib.request.urlopen(asset_req, timeout=timeout) as resp:
+            html_fragment = resp.read().decode("utf-8", errors="ignore")
+        seen_urls: set[str] = set()
+        for raw_href in _ASSET_HREF_RE.findall(html_fragment):
+            full_url = (
+                f"https://github.com{raw_href}" if raw_href.startswith("/") else raw_href
+            )
+            if full_url in seen_urls or not validate_release_asset_url(full_url):
+                continue
+            seen_urls.add(full_url)
+            name = full_url.rsplit("/", 1)[-1]
+            assets.append({"name": name, "size": 0, "browser_download_url": full_url})
+    except Exception:
+        pass
+
+    return {
+        "tag_name": tag_name,
+        "name": tag_name,
+        "body": "",
+        "html_url": html_url,
+        "published_at": "",
+        "assets": assets,
+    }
+
+
+def _format_update_error(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 403:
+            return "GitHub 访问频率受限，请稍后重试或前往发布页查看"
+        if exc.code == 404:
+            return "暂未找到已发布的版本，请前往 GitHub 发布页查看"
+        return f"检查更新失败（GitHub 返回 {exc.code}），请稍后重试"
+    if isinstance(exc, (urllib.error.URLError, TimeoutError)):
+        return "连接 GitHub 超时或网络不可达，请检查网络后重试"
+    return f"检查更新失败，请稍后重试（{exc}）"
+
+
 def check_latest_release(
     current_version: str,
     fetcher: Callable[[str], dict[str, Any]] | None = None,
     timeout: float = 5.0,
+    web_fallback: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     cur_clean = str(current_version or "").strip().lstrip("vV")
+    ua = f"yuketang-todo/{cur_clean or '0.0.0'}"
     base_result: dict[str, Any] = {
         "ok": False,
         "checked_at": now_iso(),
@@ -150,6 +242,8 @@ def check_latest_release(
         "zip_size": 0,
         "error": "",
     }
+    payload: dict[str, Any] | None = None
+    first_exc: Exception | None = None
     try:
         if fetcher is not None:
             payload = fetcher(RELEASES_API_URL)
@@ -157,14 +251,31 @@ def check_latest_release(
             payload = _default_json_fetcher(
                 RELEASES_API_URL,
                 timeout=timeout,
-                user_agent=f"yuketang-todo/{cur_clean or '0.0.0'}",
+                user_agent=ua,
             )
     except Exception as exc:
-        base_result["error"] = f"检查更新失败（可稍后重试）：{exc}"
+        first_exc = exc
+
+    if not isinstance(payload, dict) or not payload.get("tag_name"):
+        fallback_fn = web_fallback
+        if fallback_fn is None and fetcher is None:
+            fallback_fn = lambda: _fetch_latest_release_via_web(timeout=timeout, user_agent=ua)
+        if fallback_fn is not None:
+            try:
+                fb_payload = fallback_fn()
+                if isinstance(fb_payload, dict) and fb_payload.get("tag_name"):
+                    payload = fb_payload
+                    first_exc = None
+            except Exception as fb_exc:
+                if first_exc is None:
+                    first_exc = fb_exc
+
+    if first_exc is not None and (not isinstance(payload, dict) or not payload.get("tag_name")):
+        base_result["error"] = _format_update_error(first_exc)
         return base_result
 
     if not isinstance(payload, dict) or not payload.get("tag_name"):
-        base_result["error"] = "未获取到有效版本信息"
+        base_result["error"] = "暂未获取到有效版本信息，请前往 GitHub 发布页查看"
         return base_result
 
     tag_name = str(payload.get("tag_name") or "").strip()

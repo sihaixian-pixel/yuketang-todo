@@ -365,7 +365,14 @@ def test_frontend_note_only_edit_does_not_override_deadline_and_safe_href_and_co
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(channel="msedge", headless=True)
+            browser = None
+            for ch in ("msedge", "chrome", None):
+                try:
+                    browser = p.chromium.launch(headless=True, **({"channel": ch} if ch else {}))
+                    break
+                except Exception:
+                    continue
+            assert browser is not None
             page = browser.new_page(viewport={"width": 1280, "height": 840})
             page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
             page.wait_for_selector(".task-card")
