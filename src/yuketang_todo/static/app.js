@@ -609,7 +609,7 @@
     openModal("edit-modal");
   }
 
-  function openCoursesModal() {
+  function renderCoursesModalList() {
     const list = $("course-mgr-list");
     list.textContent = "";
     if (!appState.courses.length) {
@@ -634,7 +634,7 @@
                 body: { tracked: !c.tracked },
               });
               await refreshState();
-              openCoursesModal();
+              renderCoursesModalList();
             } catch (err) {
               showToast(err.message);
             }
@@ -651,20 +651,14 @@
         );
       }
     }
+  }
+
+  function openCoursesModal() {
+    renderCoursesModalList();
     openModal("courses-modal");
   }
 
-  function openSettingsModal() {
-    const cfg = appState.config;
-    $("cfg-base-url").value = cfg.yuketang_base_url || "https://changjiang.yuketang.cn";
-    $("cfg-headless-sync").checked = Boolean(cfg.headless_sync);
-    $("cfg-include-video").checked = Boolean(cfg.include_video_tasks);
-    $("cfg-include-exams").checked = Boolean(cfg.include_exams);
-    $("cfg-include-archived-courses").checked = Boolean(cfg.include_archived_courses);
-    $("cfg-auto-startup").checked = Boolean(cfg.auto_sync_on_startup);
-    $("cfg-auto-interval").value = String(cfg.auto_sync_interval_minutes || 0);
-    $("cfg-todo-path").textContent = appState.todo_md_path || "data/todo.md";
-
+  function renderIgnoredList() {
     const ignList = $("ignored-list");
     ignList.textContent = "";
     if (!appState.ignored_tasks.length) {
@@ -685,13 +679,26 @@
                 await api(`/api/ignored/${encodeURIComponent(t.id)}/restore`, { method: "POST" });
                 showToast("已恢复任务");
                 await refreshState();
-                openSettingsModal();
+                renderIgnoredList();
               },
             }),
           ])
         );
       }
     }
+  }
+
+  function openSettingsModal() {
+    const cfg = appState.config;
+    $("cfg-base-url").value = cfg.yuketang_base_url || "https://changjiang.yuketang.cn";
+    $("cfg-headless-sync").checked = Boolean(cfg.headless_sync);
+    $("cfg-include-video").checked = Boolean(cfg.include_video_tasks);
+    $("cfg-include-exams").checked = Boolean(cfg.include_exams);
+    $("cfg-include-archived-courses").checked = Boolean(cfg.include_archived_courses);
+    $("cfg-auto-startup").checked = Boolean(cfg.auto_sync_on_startup);
+    $("cfg-auto-interval").value = String(cfg.auto_sync_interval_minutes || 0);
+    $("cfg-todo-path").textContent = appState.todo_md_path || "data/todo.md";
+    renderIgnoredList();
     openModal("settings-modal");
   }
 
@@ -875,7 +882,7 @@
         const res = await api("/api/courses/hide-inactive", { method: "POST", body: { days: 180 } });
         showToast(res.hidden_count > 0 ? `已隐藏 ${res.hidden_count} 门往期旧课` : "没有超过 180 天无活动的课程");
         await refreshState();
-        openCoursesModal();
+        renderCoursesModalList();
       } catch (err) {
         showToast(err.message);
       }
