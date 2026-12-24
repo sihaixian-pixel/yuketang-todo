@@ -777,6 +777,7 @@
       userOpenedLogs = false;
       $("log-drawer").classList.add("hidden");
     });
+    $("btn-help").addEventListener("click", () => openModal("help-modal"));
     $("btn-settings").addEventListener("click", openSettingsModal);
     $("btn-manage-courses").addEventListener("click", openCoursesModal);
     $("btn-top-pick-courses").addEventListener("click", openCoursesModal);

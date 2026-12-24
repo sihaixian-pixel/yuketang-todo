@@ -28,6 +28,7 @@
       <div class="topbar-actions">
         <button type="button" class="btn btn-secondary" id="btn-login">登录雨课堂</button>
         <button type="button" class="btn btn-primary" id="btn-sync">一键同步</button>
+        <button type="button" class="btn btn-ghost" id="btn-help" title="查看功能与使用说明">使用说明</button>
         <button type="button" class="btn btn-ghost" id="btn-logs" title="查看同步日志">日志</button>
         <button type="button" class="btn btn-ghost" id="btn-settings">设置</button>
         <button type="button" class="btn btn-ghost btn-danger-text" id="btn-shutdown">退出</button>
@@ -390,6 +391,69 @@
           </div>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Help & Feature Guide Modal -->
+  <div class="modal-backdrop" id="help-modal" aria-hidden="true">
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="help-modal-title">
+      <div class="modal-header">
+        <h3 id="help-modal-title">功能与使用说明</h3>
+        <button type="button" class="btn-icon modal-close" data-close="help-modal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body help-body">
+        <section class="help-section">
+          <h4>三步快速上手</h4>
+          <ol class="help-steps">
+            <li><strong>首次登录</strong>：点击右上角「登录雨课堂」，在弹出的 Edge 窗口中微信扫码登录（登录态保存在本机 <code>data/browser_profile/</code>，后续一般无需重复登录）。</li>
+            <li><strong>一键同步</strong>：点击「一键同步」，自动扫描课程列表、展开章节学习单元包并读取官方完成进度。</li>
+            <li><strong>筛选本学期科目</strong>：点击左侧「选择科目」或顶部「选择统计科目」，只勾选需要统计的课程，往期旧课一键隐藏。</li>
+          </ol>
+        </section>
+
+        <section class="help-section">
+          <h4>核心功能一览</h4>
+          <div class="help-grid">
+            <div class="help-card">
+              <strong>提交后自动打勾完成</strong>
+              <p>同步时直接读取雨课堂官方进度表（精确到做题数如 <code>已完成（2/2）</code>、<code>未完成（0/6）</code> 及图文/视频 <code>已读/未读</code>）。在雨课堂交完作业后再次同步，对应待办会自动打勾并转入「已完成」保留记录。</p>
+            </div>
+            <div class="help-card">
+              <strong>自由选择科目与进度统计</strong>
+              <p>点击「选择科目」支持按名称/教师搜索，以及「全选 / 全不选 / 仅选有待办 / 仅选近180天活跃」。未勾选科目不会计入顶部完成率、待办清单与 <code>todo.md</code>，后续同步也会自动跳过。</p>
+            </div>
+            <div class="help-card">
+              <strong>手动修改截止时间</strong>
+              <p>点击任意雨课堂任务右侧的「改时间 / 备注」可自行调整或清空截止时间。手动修改后的时间在后续同步中<strong>不会被平台覆盖</strong>，也可随时一键「恢复平台原时间」。</p>
+            </div>
+            <div class="help-card">
+              <strong>添加雨课堂之外的任务</strong>
+              <p>在顶部快捷输入框填写线下纸质作业、实验报告或群里布置的任务，可选关联课程和截止时间，按回车立即加入待办清单，与雨课堂任务统一打勾、搜索、归档或删除。</p>
+            </div>
+            <div class="help-card">
+              <strong>图文/视频单元 &amp; 待办导出</strong>
+              <p>筛选栏可一键勾选「显示图文/视频」查看全部学习单元；每次同步或勾选都会自动更新本地 <code>data/todo.md</code>（标准 <code>- [ ]</code> / <code>- [x]</code> 格式），也支持一键复制或导出 Markdown / CSV / JSON。</p>
+            </div>
+            <div class="help-card">
+              <strong>自定义域名与定时刷新</strong>
+              <p>本校使用专属雨课堂域名时，点击右上角「设置」修改域名即可；设置中还可开启「静默无头同步」和后台定时刷新（登录过期会顶部提醒，不会突然弹窗打断）。</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="help-section help-privacy">
+          <h4>隐私与分享提醒</h4>
+          <ul>
+            <li>所有待办记录、配置和浏览器登录态仅保存在程序同级 <code>data/</code> 文件夹中，本地服务仅监听 <code>127.0.0.1</code>，绝不上传第三方服务器。</li>
+            <li>本工具严格只读查询，不会自动答题、不会自动提交，也不绕过任何平台验证。</li>
+            <li>如需分享给同学，请直接分享 GitHub 下载链接或未运行过的原始安装包，<strong>切勿把自己运行后生成的 <code>data/</code> 目录发给别人</strong>。</li>
+          </ul>
+        </section>
+      </div>
+      <div class="modal-footer">
+        <a class="btn-link" href="https://github.com/sihaixian-pixel/yuketang-todo" target="_blank" rel="noopener noreferrer">v0.1.1 · GitHub 项目主页 ↗</a>
+        <button type="button" class="btn btn-primary modal-close" data-close="help-modal">我知道了</button>
+      </div>
     </div>
   </div>
 

@@ -159,3 +159,29 @@ def test_frontend_subject_selector_modal_filters_stats_and_tasks(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_frontend_help_modal_opens_shows_guide_and_closes(tmp_path):
+    st = AppStorage(tmp_path)
+    srv = create_server(st, host="127.0.0.1", port=0, enable_scheduler=False)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 840})
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+            page.click("#btn-help")
+            page.wait_for_selector("#help-modal.open")
+            text = page.locator("#help-modal").inner_text()
+            assert "快速上手" in text
+            assert "自动打勾" in text
+            assert "选择科目" in text
+            assert "手动修改" in text
+            assert "data/" in text
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#help-modal.open", state="hidden")
+            browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
