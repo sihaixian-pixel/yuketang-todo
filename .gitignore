@@ -1,0 +1,14 @@
+# Runtime data & local browser profile (contains cookies/session)
+data/
+
+# Local scratch & SDD workspace
+.superpowers/
+
+# Python / uv / pytest / packaging
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+build/
+*.egg-info/

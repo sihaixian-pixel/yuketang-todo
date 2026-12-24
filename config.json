@@ -1,0 +1,14 @@
+{
+  "yuketang_base_url": "https://changjiang.yuketang.cn",
+  "browser_channel": "msedge",
+  "login_timeout_seconds": 240,
+  "headless_sync": true,
+  "include_overdue": true,
+  "include_exams": true,
+  "include_video_tasks": false,
+  "include_archived_courses": false,
+  "auto_sync_on_startup": false,
+  "auto_sync_interval_minutes": 0,
+  "server_host": "127.0.0.1",
+  "server_port": 8770
+}
