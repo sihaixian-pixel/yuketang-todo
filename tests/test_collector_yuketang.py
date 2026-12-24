@@ -39,6 +39,7 @@ def test_parse_courses_and_activity_classification():
     )
     assert len(all_courses) == 2
 
+    assert classify_activity(9, "课前通知", {}) is None
     assert classify_activity(15, "放假通知", {}) is None
     assert classify_activity(17, "第一章视频", {}) == "视频/课件"
     assert classify_activity(19, "第一章作业", {}) == "作业"

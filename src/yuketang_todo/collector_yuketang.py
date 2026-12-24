@@ -139,9 +139,10 @@ def parse_yuketang_courses(
 def classify_activity(act_type: int | None, title: str, raw: dict[str, Any]) -> str | None:
     """Classify Yuketang activity into task category or None to ignore."""
     # Known Yuketang learn-log activity types:
-    # 15 = announcement, 14 = lesson, 2 = PPT/courseware, 17 = video,
-    # 4/5/6/9/19/20/21 = homework / exercise / exam / discussion / quiz / study task
-    if act_type == 15:
+    # 9 = announcement/notice, 15 = chapter bundle (expanded via course/chapter or pub_news),
+    # 14 = lesson, 2 = PPT/courseware, 16 = published doc/PPT leaf, 17 = video,
+    # 4/5/6/18/19/20/21 = homework / exercise / exam / discussion / quiz variants
+    if act_type in {9, 15}:
         return None
     if act_type == 17:
         return VIDEO_CATEGORY
@@ -185,7 +186,7 @@ def classify_activity(act_type: int | None, title: str, raw: dict[str, Any]) -> 
             return "测验"
         return None
 
-    if act_type in {4, 5, 6, 9, 19, 20, 21}:
+    if act_type in {4, 5, 6, 18, 19, 20, 21}:
         return _hw_or_exam_label()
 
     if _HOMEWORK_TITLE_RE.search(title) or has_hw_fields or has_problem_meta:
