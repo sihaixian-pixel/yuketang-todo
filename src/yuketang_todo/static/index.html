@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>长江雨课堂 · 学习待办看板</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 11l3 3L22 4" />
+            <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">雨课堂学习待办</h1>
+          <div class="brand-meta" id="sync-status-line">尚未同步 · 请先登录长江雨课堂</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-secondary" id="btn-login">登录雨课堂</button>
+        <button type="button" class="btn btn-primary" id="btn-sync">一键同步</button>
+        <button type="button" class="btn btn-ghost" id="btn-logs" title="查看同步日志">日志</button>
+        <button type="button" class="btn btn-ghost" id="btn-settings">设置</button>
+        <button type="button" class="btn btn-ghost btn-danger-text" id="btn-shutdown">退出</button>
+      </div>
+    </header>
+
+    <!-- Auth Expired Banner -->
+    <div class="auth-banner hidden" id="auth-banner" role="alert">
+      <div class="auth-banner-text">
+        <strong>雨课堂登录态已过期</strong>：后台定时同步已暂停，请重新扫码登录以继续自动检查提交状态。
+      </div>
+      <button type="button" class="btn btn-warning-solid" id="btn-banner-relogin">重新扫码登录</button>
+    </div>
+
+    <!-- Summary Ledger Strip -->
+    <section class="ledger-strip" aria-label="总体统计">
+      <div class="ledger-cell">
+        <span class="ledger-label">待完成</span>
+        <strong class="ledger-value" id="stat-pending">0</strong>
+      </div>
+      <div class="ledger-cell">
+        <span class="ledger-label">24小时内紧急</span>
+        <strong class="ledger-value text-amber" id="stat-urgent">0</strong>
+      </div>
+      <div class="ledger-cell">
+        <span class="ledger-label">已逾期</span>
+        <strong class="ledger-value text-crimson" id="stat-overdue">0</strong>
+      </div>
+      <div class="ledger-cell">
+        <span class="ledger-label">已完成</span>
+        <div class="ledger-value-row">
+          <strong class="ledger-value text-jade" id="stat-completed">0</strong>
+          <span class="ledger-sub" id="stat-auto-done"></span>
+        </div>
+      </div>
+      <div class="ledger-cell ledger-cell-wide">
+        <div class="ledger-progress-head">
+          <span class="ledger-label">雨课堂作业总完成率</span>
+          <span class="ledger-ratio" id="stat-overall-ratio">0/0 · 0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="stat-overall-bar" style="width: 0%"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Split Workspace -->
+    <div class="workspace">
+      <!-- Left Sidebar: Course Progress -->
+      <aside class="sidebar" aria-label="课程完成情况">
+        <div class="sidebar-header">
+          <h2 class="sidebar-title">课程完成情况</h2>
+          <button type="button" class="btn-link" id="btn-manage-courses">管理课程</button>
+        </div>
+
+        <nav class="scope-nav">
+          <button type="button" class="scope-item active" data-course-filter="all">
+            <span>全部任务</span>
+            <span class="count-pill" id="scope-all-count">0</span>
+          </button>
+          <button type="button" class="scope-item" data-course-filter="custom_only">
+            <span>自定义 / 校外任务</span>
+            <span class="count-pill" id="scope-custom-count">0</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-section-label">跟踪中的雨课堂课程</div>
+        <div class="course-list" id="course-list"></div>
+      </aside>
+
+      <!-- Right Main Workspace: To-Do List -->
+      <main class="main-panel">
+        <!-- Quick Add Bar -->
+        <form class="quick-add-bar" id="quick-add-form" autocomplete="off">
+          <input
+            type="text"
+            id="quick-title"
+            class="quick-input-title"
+            placeholder="添加雨课堂外任务（如纸质作业、实验报告），回车保存..."
+            required
+          />
+          <select id="quick-course" class="quick-select" aria-label="关联课程">
+            <option value="">其他任务</option>
+          </select>
+          <select id="quick-category" class="quick-select" aria-label="任务类型">
+            <option value="线下作业">线下作业</option>
+            <option value="作业">作业</option>
+            <option value="测验">测验</option>
+            <option value="考试">考试</option>
+            <option value="自定义">自定义</option>
+          </select>
+          <input
+            type="datetime-local"
+            id="quick-deadline"
+            class="quick-input-date"
+            aria-label="截止时间"
+          />
+          <button type="submit" class="btn btn-primary" id="quick-add-btn">添加任务</button>
+        </form>
+
+        <!-- Filter & Export Toolbar -->
+        <div class="toolbar">
+          <div class="view-tabs" role="tablist" aria-label="视图筛选">
+            <button type="button" class="view-tab active" data-view="pending">待办</button>
+            <button type="button" class="view-tab" data-view="done">已完成</button>
+            <button type="button" class="view-tab" data-view="archived">已归档</button>
+            <button type="button" class="view-tab" data-view="all">全部</button>
+          </div>
+
+          <div class="filter-controls">
+            <select id="filter-source" class="select-sm" aria-label="来源筛选">
+              <option value="all">全部来源</option>
+              <option value="yuketang">仅雨课堂</option>
+              <option value="custom">仅自定义</option>
+            </select>
+            <select id="filter-category" class="select-sm" aria-label="类型筛选">
+              <option value="all">全部类型</option>
+              <option value="作业">作业</option>
+              <option value="测验">测验</option>
+              <option value="考试">考试</option>
+              <option value="线下作业">线下作业</option>
+              <option value="视频/课件">视频/课件</option>
+              <option value="自定义">自定义</option>
+            </select>
+            <input type="search" id="filter-search" class="input-search" placeholder="搜索课程、标题或备注..." />
+            <label class="checkbox-inline">
+              <input type="checkbox" id="filter-show-overdue" checked />
+              <span>显示已逾期</span>
+            </label>
+          </div>
+
+          <div class="toolbar-actions">
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-archive-done" title="将当前已完成任务移入已归档（不影响课程完成率）">归档已完成</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-copy-md">复制待办</button>
+            <div class="dropdown">
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-export-toggle">导出 ▾</button>
+              <div class="dropdown-menu hidden" id="export-menu">
+                <a href="/api/export?format=markdown&include_done=1" download>导出 Markdown (.md)</a>
+                <a href="/api/export?format=csv&include_done=1" download>导出表格 (.csv)</a>
+                <a href="/api/export?format=json&include_done=1" download>导出 JSON (.json)</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Warning Strip (if sync produced warnings) -->
+        <div class="warning-strip hidden" id="warning-strip"></div>
+
+        <!-- Task List Container -->
+        <div class="task-groups" id="task-groups"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Live Sync Log Drawer -->
+  <section class="log-drawer hidden" id="log-drawer" aria-label="同步日志">
+    <div class="log-drawer-head">
+      <div class="log-drawer-title">
+        <span class="status-dot" id="log-status-dot"></span>
+        <span id="log-drawer-label">同步日志</span>
+      </div>
+      <div class="log-drawer-actions">
+        <button type="button" class="btn-link" id="btn-sync-visible" title="用可见 Edge 窗口强制同步，方便查看页面情况">可见窗口同步</button>
+        <button type="button" class="btn-icon" id="btn-close-logs" aria-label="收起日志">✕</button>
+      </div>
+    </div>
+    <pre class="log-output" id="log-output"></pre>
+  </section>
+
+  <!-- Edit Task Modal -->
+  <div class="modal-backdrop" id="edit-modal" aria-hidden="true">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+      <div class="modal-header">
+        <h3 id="edit-modal-title">编辑任务</h3>
+        <button type="button" class="btn-icon modal-close" data-close="edit-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="edit-form" class="modal-body">
+        <input type="hidden" id="edit-task-id" />
+        <input type="hidden" id="edit-task-source" />
+
+        <div class="form-field">
+          <label for="edit-title">任务标题</label>
+          <input type="text" id="edit-title" required />
+        </div>
+
+        <div class="form-row-2">
+          <div class="form-field">
+            <label for="edit-course-name">所属课程 / 分类</label>
+            <input type="text" id="edit-course-name" list="course-name-datalist" />
+            <datalist id="course-name-datalist"></datalist>
+          </div>
+          <div class="form-field">
+            <label for="edit-category">类型</label>
+            <select id="edit-category">
+              <option value="作业">作业</option>
+              <option value="测验">测验</option>
+              <option value="考试">考试</option>
+              <option value="线下作业">线下作业</option>
+              <option value="视频/课件">视频/课件</option>
+              <option value="自定义">自定义</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <div class="field-label-row">
+            <label for="edit-deadline">截止时间（可手动修改，后续同步不会覆盖）</label>
+            <div class="field-mini-actions">
+              <button type="button" class="btn-link" id="edit-clear-deadline-btn">清空时间</button>
+              <button type="button" class="btn-link hidden" id="edit-reset-deadline-btn">恢复平台原时间</button>
+            </div>
+          </div>
+          <input type="datetime-local" id="edit-deadline" />
+          <div class="field-hint hidden" id="edit-platform-deadline-hint"></div>
+        </div>
+
+        <div class="form-field" id="edit-url-field">
+          <label for="edit-url">相关链接（可选）</label>
+          <input type="url" id="edit-url" placeholder="https://..." />
+        </div>
+
+        <div class="form-field">
+          <label for="edit-note">个人备注</label>
+          <textarea id="edit-note" rows="3" placeholder="例如：需要手写拍照、组队分工、参考教材页码..."></textarea>
+        </div>
+
+        <div class="modal-footer">
+          <div class="modal-footer-left">
+            <button type="button" class="btn btn-sm btn-secondary" id="edit-archive-btn">归档</button>
+            <button type="button" class="btn btn-sm btn-danger-outline" id="edit-delete-btn">删除</button>
+          </div>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-secondary modal-close" data-close="edit-modal">取消</button>
+            <button type="submit" class="btn btn-primary" id="edit-save-btn">保存修改</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Course Manager Modal -->
+  <div class="modal-backdrop" id="courses-modal" aria-hidden="true">
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="courses-modal-title">
+      <div class="modal-header">
+        <h3 id="courses-modal-title">管理跟踪课程</h3>
+        <button type="button" class="btn-icon modal-close" data-close="courses-modal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="course-mgr-bar">
+          <p class="muted-text">关闭往期旧课程后，下次同步将直接跳过这些课程，待办清单和统计也会隐藏它们（随时可重新开启）。</p>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-hide-inactive">一键隐藏 180 天无活动旧课</button>
+        </div>
+        <div class="course-mgr-list" id="course-mgr-list"></div>
+      </div>
+      <div class="modal-footer">
+        <div></div>
+        <button type="button" class="btn btn-primary modal-close" data-close="courses-modal">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settings-modal" aria-hidden="true">
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+      <div class="modal-header">
+        <h3 id="settings-modal-title">设置</h3>
+        <button type="button" class="btn-icon modal-close" data-close="settings-modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="settings-form" class="modal-body">
+        <div class="form-field">
+          <label for="cfg-base-url">长江雨课堂域名</label>
+          <input type="url" id="cfg-base-url" placeholder="https://changjiang.yuketang.cn" required />
+          <div class="field-hint">默认为长江雨课堂；若学校使用定制域名（如 https://xxx.yuketang.cn）可在此修改。</div>
+        </div>
+
+        <div class="settings-grid">
+          <label class="switch-row">
+            <input type="checkbox" id="cfg-headless-sync" />
+            <div>
+              <strong>静默无头同步</strong>
+              <span>登录态有效时后台静默读取，不弹出 Edge 窗口；登录过期再弹窗。</span>
+            </div>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="cfg-include-video" />
+            <div>
+              <strong>将视频 / 课件纳入待办列表</strong>
+              <span>切换立即生效且不丢失备注；关闭时仍在侧栏显示课程视频进度。</span>
+            </div>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="cfg-include-exams" />
+            <div>
+              <strong>同步考试类任务</strong>
+              <span>包含期中、期末、试卷等考试活动。</span>
+            </div>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="cfg-include-archived-courses" />
+            <div>
+              <strong>扫描平台已归档课程</strong>
+              <span>默认只扫描在修课程，需要补查旧课时再开启。</span>
+            </div>
+          </label>
+          <label class="switch-row">
+            <input type="checkbox" id="cfg-auto-startup" />
+            <div>
+              <strong>打开软件时自动静默同步一次</strong>
+              <span>登录过期时仅显示顶部提醒条，不会突然弹窗。</span>
+            </div>
+          </label>
+          <div class="form-field">
+            <label for="cfg-auto-interval">后台定时自动刷新</label>
+            <select id="cfg-auto-interval">
+              <option value="0">关闭</option>
+              <option value="15">每 15 分钟</option>
+              <option value="30">每 30 分钟</option>
+              <option value="60">每 60 分钟</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="form-field">
+          <label>自动维护的本地 Markdown 待办文件路径</label>
+          <div class="path-box" id="cfg-todo-path">data/todo.md</div>
+        </div>
+
+        <div class="form-field">
+          <label>已忽略的雨课堂任务（不会在同步时重新出现）</label>
+          <div class="ignored-list" id="ignored-list"></div>
+        </div>
+
+        <div class="modal-footer">
+          <div></div>
+          <div class="modal-footer-right">
+            <button type="button" class="btn btn-secondary modal-close" data-close="settings-modal">取消</button>
+            <button type="submit" class="btn btn-primary">保存设置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
