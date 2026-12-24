@@ -1,0 +1,1017 @@
+from __future__ import annotations
+
+import re
+import time
+from datetime import datetime
+from typing import Any, Callable
+
+from playwright.sync_api import BrowserContext, Page
+
+from .browser import (
+    get_primary_page,
+    is_yuketang_logged_in,
+    open_persistent_context,
+    wait_for_yuketang_login,
+)
+from .models import (
+    LOCAL_TZ,
+    VIDEO_CATEGORY,
+    CourseMeta,
+    TaskItem,
+    make_yuketang_task_id,
+    normalize_title,
+    parse_deadline,
+)
+from .storage import AppState, AppStorage
+from .sync_engine import CollectedSyncBatch
+
+LogFn = Callable[[str], None]
+
+_DONE_STATUS_WORDS = {
+    "finished",
+    "completed",
+    "submitted",
+    "done",
+    "graded",
+    "passed",
+    "已完成",
+    "已提交",
+    "已批改",
+    "已交",
+    "已交卷",
+    "已阅",
+    "已作答",
+    "互评完成",
+}
+_UNDONE_STATUS_WORDS = {
+    "unfinished",
+    "uncompleted",
+    "unsubmitted",
+    "pending",
+    "todo",
+    "doing",
+    "in_progress",
+    "未完成",
+    "未提交",
+    "未作答",
+    "进行中",
+    "待提交",
+    "待完成",
+    "未开始",
+    "未交",
+    "补交",
+}
+_HOMEWORK_TITLE_RE = re.compile(
+    r"作业|测验|测试|考试|练习|主观题|客观题|互评|试卷|随堂|习题|quiz|homework|exam",
+    re.IGNORECASE,
+)
+_EXAM_TITLE_RE = re.compile(
+    r"考试|期中|期末|试卷|测验|随堂测|测试|exam|quiz",
+    re.IGNORECASE,
+)
+_DONE_TEXT_RE = re.compile(r"已完成|已提交|已批改|已交卷|已作答|已阅|完成率\s*100%")
+_UNDONE_TEXT_RE = re.compile(
+    r"未完成|未提交|未作答|待提交|待完成|未开始|进行中|未交|去完成|开始作答|继续作答"
+)
+
+
+def _extract_course_list(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if isinstance(data, dict):
+        for key in ("list", "courses", "classroom_list", "items"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def parse_yuketang_courses(
+    payload: dict[str, Any],
+    base_url: str,
+    include_archived: bool = False,
+) -> list[CourseMeta]:
+    base = base_url.rstrip("/")
+    raw_courses = _extract_course_list(payload)
+    courses: list[CourseMeta] = []
+    seen_ids: set[str] = set()
+    for row in raw_courses:
+        course_info = row.get("course") if isinstance(row.get("course"), dict) else {}
+        teacher_info = row.get("teacher") if isinstance(row.get("teacher"), dict) else {}
+        cid = row.get("classroom_id") or row.get("id") or course_info.get("classroom_id")
+        if not cid:
+            continue
+        cid_str = str(cid)
+        if cid_str in seen_ids:
+            continue
+        archived = bool(
+            row.get("is_archive") or row.get("archived") or row.get("is_archived") or False
+        )
+        if archived and not include_archived:
+            continue
+        name = (
+            course_info.get("name")
+            or row.get("course_name")
+            or row.get("name")
+            or row.get("classroom_name")
+            or f"课程 {cid_str}"
+        )
+        teacher = teacher_info.get("name") or row.get("teacher_name") or ""
+        courses.append(
+            CourseMeta(
+                classroom_id=cid_str,
+                course_name=str(name).strip(),
+                teacher_name=str(teacher).strip(),
+                url=f"{base}/v2/web/studentLog/{cid_str}",
+                tracked=True,
+                platform_archived=archived,
+            )
+        )
+        seen_ids.add(cid_str)
+    return courses
+
+
+def classify_activity(act_type: int | None, title: str, raw: dict[str, Any]) -> str | None:
+    """Classify Yuketang activity into task category or None to ignore."""
+    # Known Yuketang learn-log activity types:
+    # 15 = announcement, 14 = lesson, 2 = PPT/courseware, 17 = video,
+    # 4/5/6/9/19/20/21 = homework / exercise / exam / discussion / quiz / study task
+    if act_type == 15:
+        return None
+    if act_type == 17:
+        return VIDEO_CATEGORY
+
+    def _hw_or_exam_label() -> str:
+        if _EXAM_TITLE_RE.search(title):
+            if any(k in title.lower() for k in ("考试", "期中", "期末", "试卷", "exam")):
+                return "考试"
+            return "测验"
+        return "作业"
+
+    has_problem_meta = any(
+        isinstance(raw.get(k), (int, float)) and raw.get(k) > 0
+        for k in ("problem_count", "total_count", "question_count")
+    ) or bool(raw.get("has_problem"))
+    has_hw_fields = any(
+        raw.get(k) not in (None, "", 0)
+        for k in (
+            "homework_id",
+            "problem_set_id",
+            "exam_id",
+            "quiz_id",
+            "deadline",
+            "end_time",
+            "submit_deadline",
+        )
+    )
+
+    if act_type == 2:
+        if has_problem_meta or _HOMEWORK_TITLE_RE.search(title):
+            return _hw_or_exam_label()
+        return VIDEO_CATEGORY
+
+    if act_type == 14:
+        if has_problem_meta or _EXAM_TITLE_RE.search(title):
+            return "测验"
+        return None
+
+    if act_type in {4, 5, 6, 9, 19, 20, 21}:
+        return _hw_or_exam_label()
+
+    if _HOMEWORK_TITLE_RE.search(title) or has_hw_fields or has_problem_meta:
+        return _hw_or_exam_label()
+
+    return None
+
+
+def evaluate_completion(raw: dict[str, Any]) -> tuple[bool | None, str]:
+    """Return (is_done_or_None_if_ambiguous, human_readable_status)."""
+    for key in (
+        "is_finished",
+        "is_complete",
+        "finished",
+        "submitted",
+        "has_submitted",
+        "is_submit",
+        "is_done",
+    ):
+        if key in raw and raw[key] is not None:
+            val = raw[key]
+            if isinstance(val, bool):
+                return (True, "已完成") if val else (False, "未完成")
+            if isinstance(val, (int, float)):
+                return (True, "已完成") if int(val) == 1 else (False, "未完成")
+
+    for key in (
+        "user_status",
+        "complete_status",
+        "submit_status",
+        "status_text",
+        "status_label",
+        "state_text",
+    ):
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            norm = val.strip().lower()
+            if norm in _DONE_STATUS_WORDS or any(
+                w in norm for w in ("已完成", "已提交", "已批改", "已交卷", "已作答")
+            ):
+                return True, val.strip()
+            if norm in _UNDONE_STATUS_WORDS or any(
+                w in norm for w in ("未完成", "未提交", "未作答", "进行中", "待提交", "未开始")
+            ):
+                return False, val.strip()
+
+    for done_key, total_key in (
+        ("completed_count", "total_count"),
+        ("finish_count", "total_count"),
+        ("done_count", "problem_count"),
+        ("count", "total"),
+    ):
+        done_val = raw.get(done_key)
+        total_val = raw.get(total_key)
+        if (
+            isinstance(done_val, (int, float))
+            and isinstance(total_val, (int, float))
+            and total_val > 0
+        ):
+            if done_val >= total_val:
+                return True, f"已完成（{int(done_val)}/{int(total_val)}）"
+            return False, f"进行中（{int(done_val)}/{int(total_val)}）"
+
+    for key in ("completion", "progress", "rate"):
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            fval = float(val)
+            if fval >= 100 or (0 < fval <= 1.0 and fval >= 0.999):
+                return True, "已完成"
+            if fval > 0:
+                pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
+                return False, f"进行中（{pct}%）"
+
+    status = raw.get("status")
+    if isinstance(status, str) and status.strip():
+        norm = status.strip().lower()
+        if norm in _DONE_STATUS_WORDS:
+            return True, status.strip()
+        if norm in _UNDONE_STATUS_WORDS:
+            return False, status.strip()
+
+    return None, "未完成（待核实）"
+
+
+def _extract_deadline_raw(raw: dict[str, Any]) -> Any:
+    for key in (
+        "deadline",
+        "end_time",
+        "submit_deadline",
+        "finish_time",
+        "limit_time",
+        "due_time",
+        "endTime",
+    ):
+        val = raw.get(key)
+        if val not in (None, "", 0, "0"):
+            return val
+    return None
+
+
+def parse_learn_activities(
+    activities: list[dict[str, Any]],
+    course: CourseMeta,
+    base_url: str,
+    include_exams: bool = True,
+    now_ts: int | None = None,
+) -> list[TaskItem]:
+    if now_ts is None:
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+    base = base_url.rstrip("/")
+    cid = course.classroom_id
+    items: list[TaskItem] = []
+
+    for raw in activities:
+        if not isinstance(raw, dict):
+            continue
+        act_type_raw = raw.get("type") if raw.get("type") is not None else raw.get("actype")
+        try:
+            act_type = int(act_type_raw) if act_type_raw is not None else None
+        except (TypeError, ValueError):
+            act_type = None
+
+        title = str(
+            raw.get("title")
+            or raw.get("name")
+            or raw.get("courseware_name")
+            or raw.get("homework_name")
+            or ""
+        ).strip()
+        if not title:
+            continue
+
+        category = classify_activity(act_type, title, raw)
+        if category is None:
+            continue
+        if category == "考试" and not include_exams:
+            continue
+
+        done_flag, status_text = evaluate_completion(raw)
+        ambiguous = done_flag is None
+        platform_done = bool(done_flag)
+
+        deadline_ts, deadline_text = parse_deadline(_extract_deadline_raw(raw), now=now_ts)
+
+        raw_id = str(
+            raw.get("courseware_id")
+            or raw.get("homework_id")
+            or raw.get("problem_set_id")
+            or raw.get("exam_id")
+            or raw.get("id")
+            or ""
+        )
+        url = f"{base}/v2/web/studentLog/{cid}" if cid else f"{base}/v2/web/index"
+        if isinstance(raw.get("url"), str) and raw["url"].startswith("http"):
+            url = raw["url"]
+
+        items.append(
+            TaskItem(
+                id=make_yuketang_task_id(cid, raw_id, title),
+                source="yuketang",
+                course_id=cid,
+                course_name=course.course_name,
+                raw_id=raw_id,
+                title=title,
+                category=category,
+                platform_deadline_ts=deadline_ts,
+                platform_deadline_text=deadline_text,
+                url=url,
+                platform_done=platform_done,
+                platform_status=status_text,
+                extra={
+                    "type": act_type,
+                    "layer": "learn_log",
+                    "needs_detail": bool(
+                        not platform_done
+                        and category != VIDEO_CATEGORY
+                        and (ambiguous or deadline_ts is None)
+                    ),
+                },
+            )
+        )
+    return items
+
+
+def _is_schedule_entry_done(entry: Any) -> tuple[bool, str]:
+    if isinstance(entry, bool):
+        return (True, "已完成") if entry else (False, "未完成")
+    if isinstance(entry, (int, float)):
+        if float(entry) >= 1:
+            return True, "已完成"
+        if float(entry) > 0:
+            return False, f"进行中（{int(round(float(entry) * 100))}%）"
+        return False, "未开始"
+    if isinstance(entry, dict):
+        # Typical Yuketang leaf_schedules entry: {"status": 1, "score": ...} or {"done": true}
+        if entry.get("done") is True or entry.get("is_finished") is True:
+            return True, "已完成"
+        st = entry.get("status")
+        if isinstance(st, (int, float)):
+            if int(st) == 1:
+                return True, "已完成"
+            if int(st) in {2, 3}:
+                return False, "进行中"
+            if int(st) == 0:
+                return False, "未开始"
+        rate = entry.get("rate") or entry.get("progress") or entry.get("watch_ratio")
+        if isinstance(rate, (int, float)):
+            fval = float(rate)
+            if fval >= 100 or (0 < fval <= 1.0 and fval >= 0.95):
+                return True, "已完成"
+            if fval > 0:
+                pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
+                return False, f"进行中（{pct}%）"
+    return False, "未完成"
+
+
+def _iter_mooc_leaves(chapter_payload: dict[str, Any]) -> list[dict[str, Any]]:
+    data = chapter_payload.get("data")
+    if not isinstance(data, dict):
+        return []
+    chapters = data.get("course_chapter") or data.get("chapters") or []
+    if not isinstance(chapters, list):
+        return []
+    leaves: list[dict[str, Any]] = []
+    for ch in chapters:
+        if not isinstance(ch, dict):
+            continue
+        for sec in ch.get("section_leaf_list") or []:
+            if not isinstance(sec, dict):
+                continue
+            nested = sec.get("leaf_list")
+            if isinstance(nested, list) and nested:
+                for leaf in nested:
+                    if isinstance(leaf, dict):
+                        leaves.append(leaf)
+            else:
+                leaves.append(sec)
+    return leaves
+
+
+def parse_mooc_chapters_and_schedule(
+    chapter_payload: dict[str, Any],
+    schedule_payload: dict[str, Any] | None,
+    course: CourseMeta,
+    base_url: str,
+    now_ts: int | None = None,
+) -> tuple[list[TaskItem], int, int]:
+    if now_ts is None:
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+    base = base_url.rstrip("/")
+    cid = course.classroom_id
+
+    schedules: dict[str, Any] = {}
+    if isinstance(schedule_payload, dict):
+        sdata = schedule_payload.get("data")
+        if isinstance(sdata, dict) and isinstance(sdata.get("leaf_schedules"), dict):
+            schedules = {str(k): v for k, v in sdata["leaf_schedules"].items()}
+        elif isinstance(schedule_payload.get("leaf_schedules"), dict):
+            schedules = {str(k): v for k, v in schedule_payload["leaf_schedules"].items()}
+
+    tasks: list[TaskItem] = []
+    video_done = 0
+    video_total = 0
+
+    for leaf in _iter_mooc_leaves(chapter_payload):
+        leaf_id = str(leaf.get("id") or leaf.get("leaf_id") or "").strip()
+        title = str(leaf.get("name") or leaf.get("title") or "").strip()
+        if not title:
+            continue
+        lt_raw = leaf.get("leaf_type")
+        try:
+            leaf_type = int(lt_raw) if lt_raw is not None else None
+        except (TypeError, ValueError):
+            leaf_type = None
+
+        sched = schedules.get(leaf_id)
+        is_done, status_text = _is_schedule_entry_done(sched) if sched is not None else (False, "未开始")
+
+        if leaf_type == 0:
+            video_total += 1
+            if is_done:
+                video_done += 1
+            category = VIDEO_CATEGORY
+        elif leaf_type == 6:
+            category = "考试" if _EXAM_TITLE_RE.search(title) and ("考试" in title or "试卷" in title) else (
+                "测验" if _EXAM_TITLE_RE.search(title) else "作业"
+            )
+        elif leaf_type == 7:
+            category = VIDEO_CATEGORY
+        else:
+            continue
+
+        dl_ts, dl_text = parse_deadline(_extract_deadline_raw(leaf), now=now_ts)
+        tasks.append(
+            TaskItem(
+                id=make_yuketang_task_id(cid, f"mooc:{leaf_id}" if leaf_id else "", title),
+                source="yuketang",
+                course_id=cid,
+                course_name=course.course_name,
+                raw_id=leaf_id,
+                title=title,
+                category=category,
+                platform_deadline_ts=dl_ts,
+                platform_deadline_text=dl_text,
+                url=f"{base}/v2/web/studentLog/{cid}",
+                platform_done=is_done,
+                platform_status=status_text,
+                extra={"layer": "mooc", "leaf_type": leaf_type},
+            )
+        )
+
+    return tasks, video_done, video_total
+
+
+def merge_course_layers(
+    learn_tasks: list[TaskItem],
+    mooc_tasks: list[TaskItem],
+) -> list[TaskItem]:
+    """Merge learn-log items (primary) with MOOC chapter/schedule items without duplication."""
+    merged: list[TaskItem] = []
+    by_raw_id: dict[str, TaskItem] = {}
+    by_norm_title: dict[str, TaskItem] = {}
+
+    for item in learn_tasks:
+        key_title = normalize_title(item.title)
+        prev = by_raw_id.get(item.raw_id) if item.raw_id else None
+        if prev is None and key_title:
+            prev = by_norm_title.get(key_title)
+        if prev is None:
+            merged.append(item)
+            if item.raw_id:
+                by_raw_id[item.raw_id] = item
+            if key_title:
+                by_norm_title[key_title] = item
+        else:
+            if item.platform_done and not prev.platform_done:
+                prev.platform_done = True
+                prev.platform_status = item.platform_status
+            if prev.platform_deadline_ts is None and item.platform_deadline_ts is not None:
+                prev.platform_deadline_ts = item.platform_deadline_ts
+                prev.platform_deadline_text = item.platform_deadline_text
+
+    for mitem in mooc_tasks:
+        key_title = normalize_title(mitem.title)
+        prev = by_raw_id.get(mitem.raw_id) if mitem.raw_id else None
+        if prev is None and key_title:
+            prev = by_norm_title.get(key_title)
+        if prev is not None:
+            if mitem.platform_done and not prev.platform_done:
+                prev.platform_done = True
+                prev.platform_status = mitem.platform_status or "已完成"
+                prev.extra["needs_detail"] = False
+            if prev.platform_deadline_ts is None and mitem.platform_deadline_ts is not None:
+                prev.platform_deadline_ts = mitem.platform_deadline_ts
+                prev.platform_deadline_text = mitem.platform_deadline_text
+        else:
+            merged.append(mitem)
+            if mitem.raw_id:
+                by_raw_id[mitem.raw_id] = mitem
+            if key_title:
+                by_norm_title[key_title] = mitem
+
+    return merged
+
+
+def parse_dom_rows(
+    rows: list[dict[str, Any]],
+    course: CourseMeta,
+    base_url: str,
+    include_exams: bool = True,
+    now_ts: int | None = None,
+) -> list[TaskItem]:
+    if now_ts is None:
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+    base = base_url.rstrip("/")
+    cid = course.classroom_id
+    items: list[TaskItem] = []
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        text = str(row.get("text") or "").strip()
+        if not text:
+            continue
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if not lines:
+            continue
+
+        if not _HOMEWORK_TITLE_RE.search(text) and "截止" not in text:
+            continue
+
+        has_done = bool(_DONE_TEXT_RE.search(text))
+        has_undone = bool(_UNDONE_TEXT_RE.search(text))
+        platform_done = bool(has_done and not has_undone)
+
+        if any(k in text for k in ("考试", "期中", "期末", "试卷")):
+            category = "考试"
+        elif any(k in text for k in ("测验", "测试", "随堂")):
+            category = "测验"
+        else:
+            category = "作业"
+        if category == "考试" and not include_exams:
+            continue
+
+        title = lines[0][:80]
+        if title in {"作业", "测验", "考试", "练习"} and len(lines) > 1:
+            title = lines[1][:80]
+
+        deadline_ts, deadline_text = parse_deadline(text, now=now_ts)
+
+        href = str(row.get("href") or "")
+        if href.startswith("/"):
+            url = f"{base}{href}"
+        elif href.startswith("http"):
+            url = href
+        else:
+            url = f"{base}/v2/web/studentLog/{cid}" if cid else f"{base}/v2/web/index"
+
+        if platform_done:
+            m_done = _DONE_TEXT_RE.search(text)
+            status = m_done.group(0) if m_done else "已完成"
+        else:
+            m_undone = _UNDONE_TEXT_RE.search(text)
+            status = m_undone.group(0) if m_undone else "未完成"
+
+        items.append(
+            TaskItem(
+                id=make_yuketang_task_id(cid, "dom", title),
+                source="yuketang",
+                course_id=cid,
+                course_name=course.course_name,
+                raw_id="dom",
+                title=title,
+                category=category,
+                platform_deadline_ts=deadline_ts,
+                platform_deadline_text=deadline_text,
+                url=url,
+                platform_done=platform_done,
+                platform_status=status,
+                extra={"layer": "dom"},
+            )
+        )
+    return items
+
+
+def _fetch_json_in_page(
+    page: Page,
+    path: str,
+    classroom_id: str | None = None,
+    university_id: str | None = None,
+) -> dict[str, Any] | None:
+    try:
+        res = page.evaluate(
+            """async ({ path, cid, uid }) => {
+                for (const xtbz of ['ykt', 'cloud']) {
+                    const headers = { 'xtbz': xtbz };
+                    if (cid) headers['classroom-id'] = String(cid);
+                    if (uid) headers['university-id'] = String(uid);
+                    try {
+                        const r = await fetch(path, { credentials: 'include', headers });
+                        if (!r.ok) continue;
+                        const data = await r.json();
+                        if (data && (data.errcode === 0 || data.code === 0 || data.data)) {
+                            return { ok: true, xtbz, data };
+                        }
+                    } catch (e) {}
+                }
+                return { ok: false, data: null };
+            }""",
+            {"path": path, "cid": classroom_id, "uid": university_id},
+        )
+        if isinstance(res, dict) and res.get("ok") and isinstance(res.get("data"), dict):
+            return res["data"]
+    except Exception:
+        pass
+    return None
+
+
+def _extract_activities_from_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    data = payload.get("data")
+    has_more = False
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)], False
+    if isinstance(data, dict):
+        has_more = bool(data.get("has_more"))
+        for key in ("activities", "list", "items", "logs"):
+            val = data.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)], has_more
+    return [], False
+
+
+def _extract_dom_rows(page: Page) -> list[dict[str, Any]]:
+    try:
+        rows = page.evaluate(
+            """() => {
+                const selectors = [
+                    '.activity-info',
+                    '.lesson-item',
+                    '.log-item',
+                    '.el-card',
+                    '[class*="activity"]',
+                    '[class*="homework"]',
+                    'li'
+                ];
+                const seen = new Set();
+                const out = [];
+                for (const sel of selectors) {
+                    const els = document.querySelectorAll(sel);
+                    for (const el of els) {
+                        const text = (el.innerText || '').trim();
+                        if (text.length < 6 || text.length > 400) continue;
+                        if (!/(作业|测验|测试|考试|练习|截止|未完成|未提交|已完成|已提交)/.test(text)) continue;
+                        if (seen.has(text)) continue;
+                        seen.add(text);
+                        const a = el.querySelector('a[href]');
+                        out.push({ text, href: a ? a.getAttribute('href') : '' });
+                    }
+                    if (out.length >= 40) break;
+                }
+                return out.slice(0, 120);
+            }"""
+        )
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def _try_selective_detail_enrichment(
+    page: Page,
+    items: list[TaskItem],
+    cached_done_keys: set[tuple[str, str]],
+    max_requests: int = 30,
+) -> int:
+    fetched = 0
+    for item in items:
+        if fetched >= max_requests:
+            break
+        if not item.extra.get("needs_detail"):
+            continue
+        if not item.raw_id or item.raw_id == "dom":
+            continue
+        if (item.course_id, item.raw_id) in cached_done_keys:
+            continue
+
+        fetched += 1
+        detail = _fetch_json_in_page(
+            page,
+            f"/v2/api/web/cards/detlist/{item.raw_id}?classroom_id={item.course_id}",
+            classroom_id=item.course_id,
+        )
+        if not detail:
+            detail = _fetch_json_in_page(
+                page,
+                f"/mooc-api/v1/lms/exercise/get_exercise_list/{item.raw_id}/",
+                classroom_id=item.course_id,
+            )
+        if isinstance(detail, dict):
+            node = detail.get("data") if isinstance(detail.get("data"), dict) else detail
+            done_flag, status_text = evaluate_completion(node)
+            if done_flag is not None:
+                item.platform_done = bool(done_flag)
+                item.platform_status = status_text
+            if item.platform_deadline_ts is None:
+                dl_ts, dl_text = parse_deadline(_extract_deadline_raw(node))
+                if dl_ts is not None:
+                    item.platform_deadline_ts = dl_ts
+                    item.platform_deadline_text = dl_text
+        item.extra["needs_detail"] = False
+        time.sleep(0.2)
+    return fetched
+
+
+def _scan_with_context(
+    context: BrowserContext,
+    base_url: str,
+    config: dict[str, Any],
+    existing_state: AppState,
+    storage: AppStorage,
+    log_cb: LogFn,
+    wait_login: bool,
+) -> CollectedSyncBatch:
+    timeout = int(config.get("login_timeout_seconds") or 240)
+    include_exams = bool(config.get("include_exams", True))
+    include_archived_courses = bool(config.get("include_archived_courses", False))
+    warnings: list[str] = []
+
+    page = get_primary_page(context)
+    index_url = f"{base_url}/v2/web/index"
+    log_cb(f"[长江雨课堂] 正在打开 {index_url} ...")
+    try:
+        page.goto(index_url, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(1.5)
+    except Exception as exc:
+        return CollectedSyncBatch(
+            ok=False,
+            message=f"打开长江雨课堂失败：{exc}",
+            warnings=[str(exc)],
+        )
+
+    if not is_yuketang_logged_in(page):
+        if not wait_login:
+            return CollectedSyncBatch(
+                ok=False,
+                message="雨课堂登录已过期，请点击重新登录。",
+                auth_expired=True,
+            )
+        if not wait_for_yuketang_login(page, timeout, log_cb):
+            return CollectedSyncBatch(
+                ok=False,
+                message="长江雨课堂未完成登录，已取消同步。",
+                auth_expired=True,
+            )
+
+    courses_payload = _fetch_json_in_page(page, "/v2/api/web/courses/list?identity=2")
+    if not courses_payload:
+        return CollectedSyncBatch(
+            ok=False,
+            message="无法获取长江雨课堂课程列表，请检查学校域名配置或稍后重试。",
+        )
+
+    courses = parse_yuketang_courses(
+        courses_payload, base_url=base_url, include_archived=include_archived_courses
+    )
+    tracked_courses: list[CourseMeta] = []
+    skipped_untracked = 0
+    for c in courses:
+        prev = existing_state.courses.get(c.classroom_id)
+        if prev is not None and not prev.tracked:
+            c.tracked = False
+            skipped_untracked += 1
+            continue
+        tracked_courses.append(c)
+
+    log_cb(
+        f"[长江雨课堂] 共发现 {len(courses)} 门课程，本次扫描 {len(tracked_courses)} 门"
+        + (f"（已跳过 {skipped_untracked} 门隐藏课程）" if skipped_untracked else "")
+        + "。"
+    )
+
+    cached_done_keys = {
+        (t.course_id, t.raw_id)
+        for t in existing_state.tasks
+        if t.source == "yuketang" and t.platform_done is True and t.raw_id
+    }
+
+    all_tasks: list[TaskItem] = []
+    scanned_course_ids: set[str] = set()
+    debug_snapshot: dict[str, Any] = {
+        "base_url": base_url,
+        "courses_count": len(courses),
+        "tracked_courses_count": len(tracked_courses),
+        "courses": [c.to_dict() for c in courses],
+        "sample_activities": [],
+        "mooc_hits": 0,
+        "detail_fetches": 0,
+        "dom_fallback_courses": [],
+    }
+
+    for idx, course in enumerate(tracked_courses, start=1):
+        cid = course.classroom_id
+        cname = course.course_name
+        log_cb(f"[长江雨课堂] ({idx}/{len(tracked_courses)}) 正在扫描：{cname}")
+
+        course_activities: list[dict[str, Any]] = []
+        for page_no in range(30):
+            api_path = (
+                f"/v2/api/web/logs/learn/{cid}?actype=-1&page={page_no}&offset=20&sort=-1"
+            )
+            payload = _fetch_json_in_page(page, api_path, classroom_id=cid)
+            if not payload:
+                break
+            batch, has_more = _extract_activities_from_payload(payload)
+            if not batch:
+                break
+            course_activities.extend(batch)
+            if len(debug_snapshot["sample_activities"]) < 12:
+                debug_snapshot["sample_activities"].extend(batch[:3])
+            if not has_more and len(batch) < 20:
+                break
+            time.sleep(0.2)
+
+        learn_tasks = parse_learn_activities(
+            course_activities, course, base_url=base_url, include_exams=include_exams
+        )
+
+        # Layer 3: best-effort MOOC chapter/schedule probe
+        mooc_tasks: list[TaskItem] = []
+        try:
+            meta_payload = _fetch_json_in_page(
+                page, f"/v2/api/web/classrooms/{cid}?role=5", classroom_id=cid
+            )
+            mdata = meta_payload.get("data") if isinstance(meta_payload, dict) else None
+            if isinstance(mdata, dict):
+                sign = mdata.get("course_sign") or mdata.get("sign")
+                uv_id = mdata.get("uv_id") or mdata.get("university_id")
+                mooc_cid = mdata.get("course_id") or cid
+                if sign and uv_id:
+                    chap = _fetch_json_in_page(
+                        page,
+                        f"/mooc-api/v1/lms/learn/course/chapter?cid={mooc_cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
+                        classroom_id=cid,
+                        university_id=str(uv_id),
+                    )
+                    if chap:
+                        sched = _fetch_json_in_page(
+                            page,
+                            f"/mooc-api/v1/lms/learn/course/schedule?cid={mooc_cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
+                            classroom_id=cid,
+                            university_id=str(uv_id),
+                        )
+                        mooc_tasks, v_done, v_total = parse_mooc_chapters_and_schedule(
+                            chap, sched, course, base_url=base_url
+                        )
+                        course.mooc_video_done = v_done
+                        course.mooc_video_total = v_total
+                        if mooc_tasks or v_total > 0:
+                            debug_snapshot["mooc_hits"] += 1
+        except Exception:
+            pass
+
+        course_tasks = merge_course_layers(learn_tasks, mooc_tasks)
+
+        # Layer 4: per-course DOM fallback ONLY when API yielded zero tasks
+        if not course_tasks:
+            debug_snapshot["dom_fallback_courses"].append(cname)
+            captured: list[dict[str, Any]] = []
+
+            def _on_resp(resp: Any) -> None:
+                try:
+                    if cid in (resp.url or "") and "json" in (
+                        resp.headers.get("content-type") or ""
+                    ).lower():
+                        data = resp.json()
+                        if isinstance(data, dict):
+                            captured.append(data)
+                except Exception:
+                    pass
+
+            page.on("response", _on_resp)
+            try:
+                page.goto(
+                    f"{base_url}/v2/web/studentLog/{cid}",
+                    wait_until="domcontentloaded",
+                    timeout=30000,
+                )
+                time.sleep(2.2)
+                for label in ("作业", "测验", "考试"):
+                    try:
+                        tab = page.get_by_text(label, exact=True).first
+                        if tab.is_visible(timeout=400):
+                            tab.click(timeout=1200)
+                            time.sleep(1.0)
+                    except Exception:
+                        pass
+                cap_tasks: list[TaskItem] = []
+                for cap in captured:
+                    acts, _ = _extract_activities_from_payload(cap)
+                    if acts:
+                        cap_tasks.extend(
+                            parse_learn_activities(
+                                acts, course, base_url=base_url, include_exams=include_exams
+                            )
+                        )
+                dom_rows = _extract_dom_rows(page)
+                dom_tasks = parse_dom_rows(
+                    dom_rows, course, base_url=base_url, include_exams=include_exams
+                )
+                course_tasks = merge_course_layers(cap_tasks, dom_tasks)
+            except Exception as exc:
+                warnings.append(f"{cname} 页面兜底读取失败：{exc}")
+            finally:
+                try:
+                    page.remove_listener("response", _on_resp)
+                except Exception:
+                    pass
+
+        scanned_course_ids.add(cid)
+        all_tasks.extend(course_tasks)
+        time.sleep(0.2)
+
+    # Selective detail enrichment (bounded & throttled, skipping already-completed cache)
+    debug_snapshot["detail_fetches"] = _try_selective_detail_enrichment(
+        page, all_tasks, cached_done_keys=cached_done_keys, max_requests=30
+    )
+
+    debug_file = storage.save_debug_snapshot("yuketang_raw", debug_snapshot)
+    msg = f"同步完成：扫描 {len(scanned_course_ids)} 门课程，读取 {len(all_tasks)} 项任务。"
+    log_cb(f"[长江雨课堂] {msg}")
+    return CollectedSyncBatch(
+        ok=True,
+        message=msg,
+        courses=courses,
+        scanned_course_ids=scanned_course_ids,
+        tasks=all_tasks,
+        warnings=warnings,
+        debug_file=debug_file,
+    )
+
+
+def collect_yuketang(
+    storage: AppStorage,
+    config: dict[str, Any],
+    existing_state: AppState,
+    log_cb: LogFn,
+    interactive_fallback: bool = True,
+    force_visible: bool = False,
+) -> CollectedSyncBatch:
+    base_url = str(config.get("yuketang_base_url") or "https://changjiang.yuketang.cn").rstrip("/")
+    use_headless = bool(config.get("headless_sync", True)) and not force_visible
+
+    if use_headless:
+        with open_persistent_context(storage, config, log_cb=log_cb, headless=True) as context:
+            batch = _scan_with_context(
+                context,
+                base_url=base_url,
+                config=config,
+                existing_state=existing_state,
+                storage=storage,
+                log_cb=log_cb,
+                wait_login=False,
+            )
+        if not batch.auth_expired or not interactive_fallback:
+            return batch
+        log_cb("[长江雨课堂] 静默检测登录态已过期，正在打开可见 Edge 窗口以便微信扫码登录...")
+
+    with open_persistent_context(storage, config, log_cb=log_cb, headless=False) as context:
+        return _scan_with_context(
+            context,
+            base_url=base_url,
+            config=config,
+            existing_state=existing_state,
+            storage=storage,
+            log_cb=log_cb,
+            wait_login=interactive_fallback,
+        )

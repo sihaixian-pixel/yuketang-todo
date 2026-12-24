@@ -1,0 +1,150 @@
+from __future__ import annotations
+
+from yuketang_todo.collector_yuketang import (
+    classify_activity,
+    evaluate_completion,
+    merge_course_layers,
+    parse_dom_rows,
+    parse_learn_activities,
+    parse_mooc_chapters_and_schedule,
+    parse_yuketang_courses,
+)
+from yuketang_todo.models import CourseMeta
+
+
+def test_parse_courses_and_activity_classification():
+    payload = {
+        "data": {
+            "list": [
+                {
+                    "classroom_id": 101,
+                    "course": {"name": "有机化学"},
+                    "teacher": {"name": "王老师"},
+                    "is_archive": False,
+                },
+                {"classroom_id": 102, "course": {"name": "旧课"}, "is_archive": True},
+            ]
+        }
+    }
+    courses = parse_yuketang_courses(
+        payload, "https://changjiang.yuketang.cn", include_archived=False
+    )
+    assert len(courses) == 1
+    assert courses[0].classroom_id == "101"
+    assert courses[0].course_name == "有机化学"
+    assert courses[0].teacher_name == "王老师"
+
+    all_courses = parse_yuketang_courses(
+        payload, "https://changjiang.yuketang.cn", include_archived=True
+    )
+    assert len(all_courses) == 2
+
+    assert classify_activity(15, "放假通知", {}) is None
+    assert classify_activity(17, "第一章视频", {}) == "视频/课件"
+    assert classify_activity(19, "第一章作业", {}) == "作业"
+    assert classify_activity(19, "期中考试试卷", {}) == "考试"
+    assert classify_activity(2, "第一章PPT", {"problem_count": 5}) == "作业"
+    assert classify_activity(2, "第一章纯PPT", {}) == "视频/课件"
+
+
+def test_parse_learn_activities_keeps_both_done_and_undone():
+    course = CourseMeta(classroom_id="101", course_name="有机化学")
+    acts = [
+        {
+            "type": 19,
+            "title": "作业1",
+            "courseware_id": "w1",
+            "is_finished": True,
+            "deadline": 1798387140000,
+        },
+        {
+            "type": 19,
+            "title": "作业2",
+            "courseware_id": "w2",
+            "completed_count": 2,
+            "total_count": 5,
+            "deadline": 1798473540000,
+        },
+        {
+            "type": 17,
+            "title": "视频1",
+            "courseware_id": "v1",
+            "completion": 1.0,
+        },
+        {
+            "type": 15,
+            "title": "调课公告",
+            "id": "ann1",
+        },
+    ]
+    tasks = parse_learn_activities(acts, course, "https://changjiang.yuketang.cn")
+    assert len(tasks) == 3
+    by_raw = {t.raw_id: t for t in tasks}
+    assert by_raw["w1"].platform_done is True
+    assert by_raw["w1"].platform_status == "已完成"
+    assert by_raw["w2"].platform_done is False
+    assert "2/5" in by_raw["w2"].platform_status
+    assert by_raw["v1"].category == "视频/课件"
+    assert by_raw["v1"].platform_done is True
+
+
+def test_evaluate_completion_handles_ambiguous_and_ratio_fields():
+    assert evaluate_completion({"is_finished": 1}) == (True, "已完成")
+    assert evaluate_completion({"submit_status": "已批改"}) == (True, "已批改")
+    assert evaluate_completion({"progress": 0.6}) == (False, "进行中（60%）")
+    assert evaluate_completion({"progress": 100}) == (True, "已完成")
+    assert evaluate_completion({}) == (None, "未完成（待核实）")
+
+
+def test_mooc_chapters_schedule_and_cross_layer_dedup():
+    course = CourseMeta(classroom_id="101", course_name="有机化学")
+    chapters = {
+        "data": {
+            "course_chapter": [
+                {
+                    "section_leaf_list": [
+                        {"id": 1001, "name": "1.1 绪论视频", "leaf_type": 0},
+                        {"id": 1002, "name": "1.2 反应机理视频", "leaf_type": 0},
+                        {"id": 2001, "name": "作业1", "leaf_type": 6},
+                    ]
+                }
+            ]
+        }
+    }
+    schedule = {
+        "data": {
+            "leaf_schedules": {
+                "1001": {"status": 1, "score": 1},
+                "1002": {"status": 0},
+                "2001": {"status": 1},
+            }
+        }
+    }
+    mooc_tasks, v_done, v_total = parse_mooc_chapters_and_schedule(
+        chapters, schedule, course, "https://changjiang.yuketang.cn"
+    )
+    assert v_done == 1
+    assert v_total == 2
+
+    learn_tasks = parse_learn_activities(
+        [{"type": 19, "title": "作业1", "courseware_id": "w1", "is_finished": False}],
+        course,
+        "https://changjiang.yuketang.cn",
+    )
+    merged = merge_course_layers(learn_tasks, mooc_tasks)
+    hw_items = [t for t in merged if t.category == "作业"]
+    assert len(hw_items) == 1
+    assert hw_items[0].platform_done is True
+
+
+def test_parse_dom_rows_captures_both_done_and_undone():
+    course = CourseMeta(classroom_id="101", course_name="有机化学")
+    rows = [
+        {"text": "第一章测验\n截止时间：2026-12-28 23:59\n未提交", "href": "/v2/web/studentLog/101"},
+        {"text": "绪论作业\n已完成", "href": "/v2/web/studentLog/101"},
+        {"text": "停课通知\n请同学们注意", "href": "/v2/web/studentLog/101"},
+    ]
+    tasks = parse_dom_rows(rows, course, "https://changjiang.yuketang.cn")
+    assert len(tasks) == 2
+    assert any(t.title == "绪论作业" and t.platform_done is True for t in tasks)
+    assert any(t.title == "第一章测验" and t.platform_done is False for t in tasks)
