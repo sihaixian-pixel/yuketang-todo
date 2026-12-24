@@ -84,6 +84,12 @@ def _find_matching_task(
         found = by_raw_id.get((inc.course_id, inc.raw_id))
         if found is not None:
             return found
+    # Smooth migration: match items previously indexed by courseware_id before leaf_id extraction
+    cw_id = str(inc.extra.get("courseware_id") or "").strip()
+    if cw_id:
+        found_cw = by_raw_id.get((inc.course_id, cw_id))
+        if found_cw is not None and found_cw.id not in seen_ids:
+            return found_cw
 
     inc_is_video = inc.category == VIDEO_CATEGORY
     inc_is_cross_layer = (not inc_has_stable_id) or (inc.extra.get("layer") == "mooc")

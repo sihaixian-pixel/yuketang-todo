@@ -175,6 +175,11 @@ def classify_activity(act_type: int | None, title: str, raw: dict[str, Any]) -> 
             return _hw_or_exam_label()
         return VIDEO_CATEGORY
 
+    if act_type == 16:
+        if has_problem_meta or _HOMEWORK_TITLE_RE.search(title):
+            return _hw_or_exam_label()
+        return VIDEO_CATEGORY
+
     if act_type == 14:
         if has_problem_meta or _EXAM_TITLE_RE.search(title):
             return "测验"
@@ -266,18 +271,27 @@ def evaluate_completion(raw: dict[str, Any]) -> tuple[bool | None, str]:
 
 
 def _extract_deadline_raw(raw: dict[str, Any]) -> Any:
-    for key in (
+    dl_keys = (
         "deadline",
+        "score_deadline",
         "end_time",
         "submit_deadline",
         "finish_time",
         "limit_time",
         "due_time",
         "endTime",
-    ):
+        "score_d",
+    )
+    for key in dl_keys:
         val = raw.get(key)
         if val not in (None, "", 0, "0"):
             return val
+    content = raw.get("content")
+    if isinstance(content, dict):
+        for key in dl_keys:
+            val = content.get(key)
+            if val not in (None, "", 0, "0"):
+                return val
     return None
 
 
@@ -326,13 +340,19 @@ def parse_learn_activities(
 
         deadline_ts, deadline_text = parse_deadline(_extract_deadline_raw(raw), now=now_ts)
 
-        raw_id = str(
-            raw.get("courseware_id")
-            or raw.get("homework_id")
-            or raw.get("problem_set_id")
-            or raw.get("exam_id")
-            or raw.get("id")
-            or ""
+        content = raw.get("content") if isinstance(raw.get("content"), dict) else {}
+        leaf_id = str(content.get("leaf_id") or raw.get("leaf_id") or "").strip()
+        courseware_id = str(raw.get("courseware_id") or "").strip()
+        raw_id = (
+            leaf_id
+            or courseware_id
+            or str(
+                raw.get("homework_id")
+                or raw.get("problem_set_id")
+                or raw.get("exam_id")
+                or raw.get("id")
+                or ""
+            )
         )
         url = f"{base}/v2/web/studentLog/{cid}" if cid else f"{base}/v2/web/index"
         safe_raw_url = sanitize_http_url(raw.get("url"))
@@ -356,6 +376,8 @@ def parse_learn_activities(
                 extra={
                     "type": act_type,
                     "layer": "learn_log",
+                    "leaf_id": leaf_id,
+                    "courseware_id": courseware_id,
                     "needs_detail": bool(
                         not bool(platform_done)
                         and category != VIDEO_CATEGORY
@@ -367,49 +389,88 @@ def parse_learn_activities(
     return items
 
 
-def _is_schedule_entry_done(entry: Any) -> tuple[bool, str]:
+def _is_schedule_entry_done(entry: Any, leaf_type: int | None = None) -> tuple[bool, str]:
+    done_word = "已读" if leaf_type == 3 else "已完成"
+    undone_word = "未读" if leaf_type == 3 else "未开始"
+
     if isinstance(entry, bool):
-        return (True, "已完成") if entry else (False, "未完成")
+        return (True, done_word) if entry else (False, undone_word)
     if isinstance(entry, (int, float)):
-        if float(entry) >= 1:
-            return True, "已完成"
-        if float(entry) > 0:
-            return False, f"进行中（{int(round(float(entry) * 100))}%）"
-        return False, "未开始"
+        fval = float(entry)
+        if fval >= 0.95:
+            return True, done_word
+        if fval > 0:
+            pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
+            return False, f"进行中（{pct}%）"
+        return False, undone_word
     if isinstance(entry, dict):
-        # Typical Yuketang leaf_schedules entry: {"status": 1, "score": ...} or {"done": true}
+        # Changjiang Yuketang homework format: {"total": N, "done": K}
+        total_val = entry.get("total")
+        done_val = entry.get("done")
+        if (
+            isinstance(total_val, (int, float))
+            and not isinstance(total_val, bool)
+            and isinstance(done_val, (int, float))
+            and not isinstance(done_val, bool)
+        ):
+            t_i = int(total_val)
+            d_i = int(done_val)
+            if t_i > 0 and d_i >= t_i:
+                return True, f"已完成（{d_i}/{t_i}）"
+            if d_i > 0:
+                return False, f"进行中（{d_i}/{t_i}）"
+            if t_i > 0:
+                return False, f"未完成（0/{t_i}）"
+            return False, "未开始"
+
         if entry.get("done") is True or entry.get("is_finished") is True:
-            return True, "已完成"
+            return True, done_word
         st = entry.get("status")
-        if isinstance(st, (int, float)):
+        if isinstance(st, (int, float)) and not isinstance(st, bool):
             if int(st) == 1:
-                return True, "已完成"
+                return True, done_word
             if int(st) in {2, 3}:
                 return False, "进行中"
             if int(st) == 0:
-                return False, "未开始"
+                return False, undone_word
         rate = entry.get("rate") or entry.get("progress") or entry.get("watch_ratio")
-        if isinstance(rate, (int, float)):
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool):
             fval = float(rate)
             if fval >= 100 or (0 < fval <= 1.0 and fval >= 0.95):
-                return True, "已完成"
+                return True, done_word
             if fval > 0:
                 pct = int(round(fval * 100)) if fval <= 1.0 else int(round(fval))
                 return False, f"进行中（{pct}%）"
     return False, "未完成"
 
 
-def _iter_mooc_leaves(chapter_payload: dict[str, Any]) -> list[dict[str, Any]]:
+def _iter_mooc_leaves(chapter_payload: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     data = chapter_payload.get("data")
     if not isinstance(data, dict):
         return []
-    chapters = data.get("course_chapter") or data.get("chapters") or []
+    chapters = (
+        data.get("course_chapter")
+        or data.get("chapters")
+        or data.get("content_info")
+        or []
+    )
     if not isinstance(chapters, list):
         return []
-    leaves: list[dict[str, Any]] = []
+    leaves: list[tuple[str, dict[str, Any]]] = []
     for ch in chapters:
         if not isinstance(ch, dict):
             continue
+        ch_name = str(ch.get("name") or "").strip()
+        # pub_news format has chapter.leaf_list and chapter.section_list[].leaf_list
+        for direct_leaf in ch.get("leaf_list") or []:
+            if isinstance(direct_leaf, dict):
+                leaves.append((ch_name, direct_leaf))
+        for sec in ch.get("section_list") or []:
+            if isinstance(sec, dict):
+                for leaf in sec.get("leaf_list") or []:
+                    if isinstance(leaf, dict):
+                        leaves.append((ch_name, leaf))
+        # mooc-api course/chapter format has chapter.section_leaf_list
         for sec in ch.get("section_leaf_list") or []:
             if not isinstance(sec, dict):
                 continue
@@ -417,10 +478,25 @@ def _iter_mooc_leaves(chapter_payload: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(nested, list) and nested:
                 for leaf in nested:
                     if isinstance(leaf, dict):
-                        leaves.append(leaf)
+                        leaves.append((ch_name, leaf))
             else:
-                leaves.append(sec)
+                leaves.append((ch_name, sec))
     return leaves
+
+
+_GENERIC_LEAF_TITLE_RE = re.compile(
+    r"^(随堂作业|课后作业|作业|测验|随堂测|讨论|练习|练习题|作业\d+|测验\d+)$"
+)
+
+
+def _format_leaf_title(chapter_name: str, raw_title: str) -> str:
+    if not chapter_name:
+        return raw_title
+    if chapter_name in raw_title or raw_title in chapter_name:
+        return raw_title
+    if _GENERIC_LEAF_TITLE_RE.match(raw_title) or len(raw_title) <= 6:
+        return f"{chapter_name} · {raw_title}"
+    return raw_title
 
 
 def parse_mooc_chapters_and_schedule(
@@ -428,6 +504,8 @@ def parse_mooc_chapters_and_schedule(
     schedule_payload: dict[str, Any] | None,
     course: CourseMeta,
     base_url: str,
+    include_exams: bool = True,
+    fallback_deadline_raw: Any = None,
     now_ts: int | None = None,
 ) -> tuple[list[TaskItem], int, int]:
     if now_ts is None:
@@ -447,10 +525,10 @@ def parse_mooc_chapters_and_schedule(
     video_done = 0
     video_total = 0
 
-    for leaf in _iter_mooc_leaves(chapter_payload):
+    for ch_name, leaf in _iter_mooc_leaves(chapter_payload):
         leaf_id = str(leaf.get("id") or leaf.get("leaf_id") or "").strip()
-        title = str(leaf.get("name") or leaf.get("title") or "").strip()
-        if not title:
+        raw_title = str(leaf.get("name") or leaf.get("title") or "").strip()
+        if not raw_title:
             continue
         lt_raw = leaf.get("leaf_type")
         try:
@@ -459,26 +537,45 @@ def parse_mooc_chapters_and_schedule(
             leaf_type = None
 
         sched = schedules.get(leaf_id)
-        is_done, status_text = _is_schedule_entry_done(sched) if sched is not None else (False, "未开始")
+        if sched is not None:
+            is_done, status_text = _is_schedule_entry_done(sched, leaf_type=leaf_type)
+        else:
+            is_done = False
+            status_text = "未读" if leaf_type == 3 else "未开始"
 
-        if leaf_type == 0:
+        if leaf_type in {0, 3, 7}:
             video_total += 1
             if is_done:
                 video_done += 1
             category = VIDEO_CATEGORY
+        elif leaf_type == 4:
+            category = "作业" if _HOMEWORK_TITLE_RE.search(raw_title) else "讨论"
+        elif leaf_type == 5:
+            category = "考试"
         elif leaf_type == 6:
-            category = "考试" if _EXAM_TITLE_RE.search(title) and ("考试" in title or "试卷" in title) else (
-                "测验" if _EXAM_TITLE_RE.search(title) else "作业"
+            category = (
+                "考试"
+                if _EXAM_TITLE_RE.search(raw_title)
+                and any(k in raw_title.lower() for k in ("考试", "期中", "期末", "试卷", "exam"))
+                else ("测验" if _EXAM_TITLE_RE.search(raw_title) else "作业")
             )
-        elif leaf_type == 7:
-            category = VIDEO_CATEGORY
         else:
             continue
 
-        dl_ts, dl_text = parse_deadline(_extract_deadline_raw(leaf), now=now_ts)
+        if category == "考试" and not include_exams:
+            continue
+
+        title = _format_leaf_title(ch_name, raw_title)
+        dl_raw = _extract_deadline_raw(leaf)
+        if dl_raw is None:
+            dl_raw = fallback_deadline_raw
+        dl_ts, dl_text = parse_deadline(dl_raw, now=now_ts)
+
+        leaf_url = sanitize_http_url(leaf.get("learningSpaceUrl")) or f"{base}/v2/web/studentLog/{cid}"
+
         tasks.append(
             TaskItem(
-                id=make_yuketang_task_id(cid, f"mooc:{leaf_id}" if leaf_id else "", title),
+                id=make_yuketang_task_id(cid, leaf_id, raw_title),
                 source="yuketang",
                 course_id=cid,
                 course_name=course.course_name,
@@ -487,10 +584,15 @@ def parse_mooc_chapters_and_schedule(
                 category=category,
                 platform_deadline_ts=dl_ts,
                 platform_deadline_text=dl_text,
-                url=f"{base}/v2/web/studentLog/{cid}",
+                url=leaf_url,
                 platform_done=is_done,
                 platform_status=status_text,
-                extra={"layer": "mooc", "leaf_type": leaf_type},
+                extra={
+                    "layer": "mooc",
+                    "leaf_type": leaf_type,
+                    "chapter_name": ch_name,
+                    "leaf_id": leaf_id,
+                },
             )
         )
 
@@ -882,9 +984,15 @@ def _scan_with_context(
         learn_tasks = parse_learn_activities(
             course_activities, course, base_url=base_url, include_exams=include_exams
         )
+        # Track course recent activity from create_time so "近180天活跃" works even without deadlines
+        for act in course_activities:
+            ct_ts, _ = parse_deadline(act.get("create_time"))
+            if ct_ts is not None and (course.last_activity_ts is None or ct_ts > course.last_activity_ts):
+                course.last_activity_ts = ct_ts
 
-        # Layer 3: best-effort MOOC chapter/schedule probe
+        # Layer 3: MOOC / LMS chapter tree & official leaf_schedules (expands 50+ unit bundles & gives exact done/total!)
         mooc_tasks: list[TaskItem] = []
+        leaf_schedules_map: dict[str, Any] = {}
         try:
             meta_payload = _fetch_json_in_page(
                 page, f"/v2/api/web/classrooms/{cid}?role=5", classroom_id=cid
@@ -893,30 +1001,89 @@ def _scan_with_context(
             if isinstance(mdata, dict):
                 sign = mdata.get("course_sign") or mdata.get("sign")
                 uv_id = mdata.get("uv_id") or mdata.get("university_id")
-                mooc_cid = mdata.get("course_id") or cid
+                class_end = mdata.get("class_end")
+                ce_ts, _ = parse_deadline(mdata.get("class_start") or class_end)
+                if ce_ts is not None and (course.last_activity_ts is None or ce_ts > course.last_activity_ts):
+                    course.last_activity_ts = ce_ts
+
                 if sign and uv_id:
+                    # Changjiang Yuketang uses classroom_id as `cid` in mooc-api chapter & schedule
                     chap = _fetch_json_in_page(
                         page,
-                        f"/mooc-api/v1/lms/learn/course/chapter?cid={mooc_cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
+                        f"/mooc-api/v1/lms/learn/course/chapter?cid={cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
                         classroom_id=cid,
                         university_id=str(uv_id),
                     )
-                    if chap:
-                        sched = _fetch_json_in_page(
+                    if not chap and mdata.get("course_id"):
+                        alt_cid = mdata["course_id"]
+                        chap = _fetch_json_in_page(
                             page,
-                            f"/mooc-api/v1/lms/learn/course/schedule?cid={mooc_cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
+                            f"/mooc-api/v1/lms/learn/course/chapter?cid={alt_cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
                             classroom_id=cid,
                             university_id=str(uv_id),
                         )
+                    sched = _fetch_json_in_page(
+                        page,
+                        f"/mooc-api/v1/lms/learn/course/schedule?cid={cid}&sign={sign}&term=latest&uv_id={uv_id}&classroom_id={cid}",
+                        classroom_id=cid,
+                        university_id=str(uv_id),
+                    )
+                    if isinstance(sched, dict):
+                        sdata = sched.get("data")
+                        if isinstance(sdata, dict) and isinstance(sdata.get("leaf_schedules"), dict):
+                            leaf_schedules_map = {str(k): v for k, v in sdata["leaf_schedules"].items()}
+                    if chap:
                         mooc_tasks, v_done, v_total = parse_mooc_chapters_and_schedule(
-                            chap, sched, course, base_url=base_url
+                            chap,
+                            sched,
+                            course,
+                            base_url=base_url,
+                            include_exams=include_exams,
+                            fallback_deadline_raw=class_end,
                         )
                         course.mooc_video_done = v_done
                         course.mooc_video_total = v_total
                         if mooc_tasks or v_total > 0:
                             debug_snapshot["mooc_hits"] += 1
+
+                # Fallback expansion for type=15 bundles via pub_news if chapter endpoint returned nothing
+                if not mooc_tasks:
+                    bundle_ids = [
+                        (str(a.get("courseware_id") or ""), _extract_deadline_raw(a))
+                        for a in course_activities
+                        if a.get("type") == 15 and a.get("courseware_id")
+                    ]
+                    for b_id, b_dl in bundle_ids[:5]:
+                        pub = _fetch_json_in_page(
+                            page,
+                            f"/c27/online_courseware/xty/kls/pub_news/{b_id}/",
+                            classroom_id=cid,
+                        )
+                        if pub:
+                            b_tasks, bv_done, bv_total = parse_mooc_chapters_and_schedule(
+                                pub,
+                                {"data": {"leaf_schedules": leaf_schedules_map}},
+                                course,
+                                base_url=base_url,
+                                include_exams=include_exams,
+                                fallback_deadline_raw=b_dl,
+                            )
+                            mooc_tasks.extend(b_tasks)
+                            course.mooc_video_done += bv_done
+                            course.mooc_video_total += bv_total
+                            time.sleep(0.15)
         except Exception:
             pass
+
+        # Enrich standalone learn_log items directly from official leaf_schedules by leaf_id
+        if leaf_schedules_map:
+            for lt_item in learn_tasks:
+                lid = str(lt_item.extra.get("leaf_id") or lt_item.raw_id or "")
+                if lid and lid in leaf_schedules_map:
+                    done_val, st_text = _is_schedule_entry_done(leaf_schedules_map[lid])
+                    lt_item.platform_done = done_val
+                    lt_item.platform_status = st_text
+                    lt_item.extra["needs_detail"] = False
 
         course_tasks = merge_course_layers(learn_tasks, mooc_tasks)
 

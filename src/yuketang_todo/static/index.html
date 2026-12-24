@@ -152,14 +152,19 @@
               <option value="作业">作业</option>
               <option value="测验">测验</option>
               <option value="考试">考试</option>
+              <option value="讨论">讨论</option>
               <option value="线下作业">线下作业</option>
-              <option value="视频/课件">视频/课件</option>
+              <option value="视频/课件">图文/视频课件</option>
               <option value="自定义">自定义</option>
             </select>
             <input type="search" id="filter-search" class="input-search" placeholder="搜索课程、标题或备注..." />
             <label class="checkbox-inline">
               <input type="checkbox" id="filter-show-overdue" checked />
               <span>显示已逾期</span>
+            </label>
+            <label class="checkbox-inline" title="开启后一并展示图文、PPT课件和视频学习单元">
+              <input type="checkbox" id="filter-show-video" />
+              <span>显示图文/视频</span>
             </label>
           </div>
 

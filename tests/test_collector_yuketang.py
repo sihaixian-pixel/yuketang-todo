@@ -148,3 +148,116 @@ def test_parse_dom_rows_captures_both_done_and_undone():
     assert len(tasks) == 2
     assert any(t.title == "绪论作业" and t.platform_done is True for t in tasks)
     assert any(t.title == "第一章测验" and t.platform_done is False for t in tasks)
+
+
+def test_real_changjiang_chapter_schedule_dict_done_total_and_leaf_types():
+    course = CourseMeta(classroom_id="25240709", course_name="有机化学 I1")
+    chapters = {
+        "data": {
+            "course_chapter": [
+                {
+                    "name": "第一章 绪论",
+                    "section_leaf_list": [
+                        {
+                            "id": 48966316,
+                            "name": "第一周学习任务",
+                            "leaf_type": 3,
+                            "score_deadline": 1801411199000,
+                        },
+                        {
+                            "id": 48966318,
+                            "name": "绪论随堂作业1",
+                            "leaf_type": 6,
+                            "score_deadline": 1801411199000,
+                        },
+                        {
+                            "id": 48966353,
+                            "name": "第四章课后作业",
+                            "leaf_type": 6,
+                            "score_deadline": 1801411199000,
+                        },
+                        {
+                            "id": 48966321,
+                            "name": "第一章 作业4",
+                            "leaf_type": 4,
+                            "score_deadline": 1801411199000,
+                        },
+                    ],
+                },
+                {
+                    "name": "第二章 有机化合物的命名",
+                    "section_leaf_list": [
+                        {
+                            "id": 48966324,
+                            "name": "随堂作业",
+                            "leaf_type": 6,
+                            "score_deadline": 1801411199000,
+                        },
+                    ],
+                },
+            ]
+        }
+    }
+    schedule = {
+        "data": {
+            "leaf_schedules": {
+                "48966316": 1,
+                "48966318": {"total": 1, "done": 1},
+                "48966353": {"total": 4, "done": 0},
+                "48966321": 0,
+                "48966324": {"total": 2, "done": 2},
+            }
+        }
+    }
+    tasks, v_done, v_total = parse_mooc_chapters_and_schedule(
+        chapters, schedule, course, "https://changjiang.yuketang.cn"
+    )
+    assert len(tasks) == 5
+    # 图文 (leaf_type 3) counted in courseware/video progress too
+    assert v_done == 1 and v_total == 1
+
+    by_raw = {t.raw_id: t for t in tasks}
+    assert by_raw["48966316"].category == "视频/课件"
+    assert by_raw["48966316"].platform_done is True
+    assert by_raw["48966316"].platform_status == "已读"
+    assert by_raw["48966316"].deadline_text == "2027-01-31 23:59"
+
+    assert by_raw["48966318"].category == "作业"
+    assert by_raw["48966318"].platform_done is True
+    assert by_raw["48966318"].platform_status == "已完成（1/1）"
+
+    assert by_raw["48966353"].category == "作业"
+    assert by_raw["48966353"].platform_done is False
+    assert by_raw["48966353"].platform_status == "未完成（0/4）"
+
+    assert by_raw["48966321"].category == "作业"
+    assert by_raw["48966321"].platform_done is False
+
+    # Generic title like "随堂作业" gets chapter prefix for clarity
+    assert "第二章" in by_raw["48966324"].title and "随堂作业" in by_raw["48966324"].title
+    assert by_raw["48966324"].platform_done is True
+    assert by_raw["48966324"].platform_status == "已完成（2/2）"
+
+
+def test_learn_activities_extracts_nested_content_score_d_and_leaf_id():
+    course = CourseMeta(classroom_id="25242512", course_name="大学物理Ⅲ2")
+    acts = [
+        {
+            "classroom_id": 25242512,
+            "title": "第13次课作业-第13章",
+            "content": {
+                "sku_id": 12451041,
+                "score_d": 1801411199000,
+                "leaf_id": 52981059,
+            },
+            "create_time": 1797912685000,
+            "courseware_id": "2574264",
+            "type": 19,
+            "id": 36728015,
+        }
+    ]
+    tasks = parse_learn_activities(acts, course, "https://changjiang.yuketang.cn")
+    assert len(tasks) == 1
+    assert tasks[0].raw_id == "52981059"
+    assert tasks[0].deadline_text == "2027-01-31 23:59"
+    assert tasks[0].extra["courseware_id"] == "2574264"

@@ -168,6 +168,9 @@
       if (tabLabels[tab.dataset.view]) tab.textContent = tabLabels[tab.dataset.view];
     });
 
+    const showVideoEl = $("filter-show-video");
+    if (showVideoEl) showVideoEl.checked = Boolean(appState.config.include_video_tasks);
+
     const warnStrip = $("warning-strip");
     if (Array.isArray(meta.warnings) && meta.warnings.length > 0) {
       warnStrip.textContent = `同步提示：${meta.warnings.join("；")}`;
@@ -241,7 +244,7 @@
             c.video_total > 0 && c.hw_total > 0
               ? el("div", {
                   className: "course-video-sub",
-                  text: `视频进度 ${c.video_done}/${c.video_total} (${c.video_pct}%)`,
+                  text: `图文/视频 ${c.video_done}/${c.video_total} (${c.video_pct}%)`,
                 })
               : null,
           ]
@@ -861,6 +864,17 @@
     $("filter-show-overdue").addEventListener("change", (e) => {
       ui.showOverdue = e.target.checked;
       renderTaskGroups();
+    });
+    $("filter-show-video").addEventListener("change", async (e) => {
+      try {
+        await api("/api/config", {
+          method: "POST",
+          body: { include_video_tasks: e.target.checked },
+        });
+        await refreshState();
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     $("quick-add-form").addEventListener("submit", async (e) => {
