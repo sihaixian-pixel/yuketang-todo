@@ -161,7 +161,7 @@ class AppStorage:
                         for k, v in loaded.items():
                             if k in ALLOWED_CONFIG_KEYS:
                                 cfg[k] = v
-                except (OSError, json.JSONDecodeError):
+                except (OSError, json.JSONDecodeError, ValueError, TypeError):
                     pass
             return cfg
 
@@ -177,8 +177,13 @@ class AppStorage:
                     if val and not re.match(r"^https?://", val, re.IGNORECASE):
                         val = "https://" + val
                     cfg[k] = val or DEFAULT_CONFIG["yuketang_base_url"]
-                elif k in {"browser_channel", "server_host"}:
+                elif k == "browser_channel":
                     cfg[k] = str(v).strip()
+                elif k == "server_host":
+                    host_val = str(v).strip()
+                    if host_val not in {"127.0.0.1", "localhost", "::1"}:
+                        raise ValueError("本地服务仅允许绑定本机回环地址（127.0.0.1 / localhost）")
+                    cfg[k] = host_val
                 elif k in {"login_timeout_seconds", "server_port", "auto_sync_interval_minutes"}:
                     iv = int(v)
                     if k == "auto_sync_interval_minutes":
@@ -230,7 +235,7 @@ class AppStorage:
                 if not isinstance(raw, dict):
                     raise ValueError("state.json root must be an object")
                 return AppState.from_dict(raw)
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (OSError, json.JSONDecodeError, ValueError, TypeError):
                 self._backup_corrupt_state()
                 return AppState()
 

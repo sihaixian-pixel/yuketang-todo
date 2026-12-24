@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .models import CourseMeta, TaskItem, normalize_title, now_iso
+from .models import VIDEO_CATEGORY, CourseMeta, TaskItem, normalize_title, now_iso
 from .storage import AppState
 
 
@@ -74,27 +74,43 @@ def _find_matching_task(
     inc: TaskItem,
     by_id: dict[str, TaskItem],
     by_raw_id: dict[tuple[str, str], TaskItem],
-    by_title: dict[tuple[str, str], list[TaskItem]],
+    by_title: dict[tuple[str, bool, str], list[TaskItem]],
     seen_ids: set[str],
 ) -> TaskItem | None:
     if inc.id in by_id:
         return by_id[inc.id]
-    if inc.raw_id and inc.raw_id != "dom":
+    inc_has_stable_id = bool(inc.raw_id) and inc.raw_id != "dom"
+    if inc_has_stable_id:
         found = by_raw_id.get((inc.course_id, inc.raw_id))
         if found is not None:
             return found
-    norm_key = (inc.course_id, normalize_title(inc.title))
+
+    inc_is_video = inc.category == VIDEO_CATEGORY
+    inc_is_cross_layer = (not inc_has_stable_id) or (inc.extra.get("layer") == "mooc")
+    norm_key = (inc.course_id, inc_is_video, normalize_title(inc.title))
     candidates = by_title.get(norm_key) or []
     if not candidates:
         return None
-    # Prefer an unseen candidate with matching category, then any unseen, then first
-    for cand in candidates:
-        if cand.id not in seen_ids and cand.category == inc.category:
+
+    # Only fall back to title match for unkeyed/DOM/MOOC items or candidates lacking a stable raw_id;
+    # distinct learn_log items with different non-empty raw_ids (e.g. multiple "随堂测验") must NOT collapse.
+    eligible = [
+        cand
+        for cand in candidates
+        if cand.id not in seen_ids
+        and (
+            inc_is_cross_layer
+            or not cand.raw_id
+            or cand.raw_id == "dom"
+            or cand.extra.get("layer") == "mooc"
+        )
+    ]
+    for cand in eligible:
+        if cand.category == inc.category:
             return cand
-    for cand in candidates:
-        if cand.id not in seen_ids:
-            return cand
-    return candidates[0]
+    if eligible:
+        return eligible[0]
+    return None
 
 
 def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeReport:
@@ -116,7 +132,7 @@ def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeRepo
 
     by_id: dict[str, TaskItem] = {}
     by_raw_id: dict[tuple[str, str], TaskItem] = {}
-    by_title: dict[tuple[str, str], list[TaskItem]] = {}
+    by_title: dict[tuple[str, bool, str], list[TaskItem]] = {}
 
     for t in state.tasks:
         if t.source != "yuketang":
@@ -124,7 +140,9 @@ def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeRepo
         by_id[t.id] = t
         if t.raw_id and t.raw_id != "dom":
             by_raw_id[(t.course_id, t.raw_id)] = t
-        by_title.setdefault((t.course_id, normalize_title(t.title)), []).append(t)
+        by_title.setdefault(
+            (t.course_id, t.category == VIDEO_CATEGORY, normalize_title(t.title)), []
+        ).append(t)
 
     seen_existing_ids: set[str] = set()
 
@@ -157,16 +175,18 @@ def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeRepo
                 prev.platform_deadline_ts = inc.platform_deadline_ts
                 prev.platform_deadline_text = inc.platform_deadline_text
 
-            if inc.platform_status:
-                prev.platform_status = inc.platform_status
             prev.missing_on_platform = False
 
-            # Auto-check state machine: platform_done False -> True clears manual override
+            # Auto-check state machine: preserve prior confirmed completion when incoming is ambiguous (None)
             was_platform_done = bool(prev.platform_done)
             if inc.platform_done is not None:
                 now_platform_done = bool(inc.platform_done)
+                if inc.platform_status:
+                    prev.platform_status = inc.platform_status
             else:
                 now_platform_done = was_platform_done
+                if not was_platform_done and inc.platform_status:
+                    prev.platform_status = inc.platform_status
             prev.platform_done = now_platform_done
 
             if not was_platform_done and now_platform_done:
@@ -196,9 +216,10 @@ def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeRepo
             by_id[new_task.id] = new_task
             if new_task.raw_id and new_task.raw_id != "dom":
                 by_raw_id[(new_task.course_id, new_task.raw_id)] = new_task
-            by_title.setdefault((new_task.course_id, normalize_title(new_task.title)), []).append(
-                new_task
-            )
+            by_title.setdefault(
+                (new_task.course_id, new_task.category == VIDEO_CATEGORY, normalize_title(new_task.title)),
+                [],
+            ).append(new_task)
             seen_existing_ids.add(new_task.id)
             report.added += 1
 

@@ -8,6 +8,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 LOCAL_TZ = timezone(timedelta(hours=8))
 
@@ -48,6 +49,24 @@ _NORM_TITLE_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 
 def normalize_title(title: str) -> str:
     return _NORM_TITLE_RE.sub("", (title or "").strip()).lower()
+
+
+def sanitize_http_url(raw: Any) -> str:
+    """Return stripped URL only if scheme is http/https with non-empty host; else ''."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+        return s
+    return ""
+
+
+def _collapse_md_line(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", (text or "").strip())
 
 
 _FULL_DATE_RE = re.compile(
@@ -600,17 +619,22 @@ def render_todo_markdown(
             lines.append("")
             for t, countdown in entries:
                 src_label = "雨课堂" if t.source == "yuketang" else "自定义"
-                title_part = f"[{t.title}]({t.url})" if t.url else t.title
+                safe_url = sanitize_http_url(t.url)
+                clean_title = _collapse_md_line(t.title)
+                clean_course = _collapse_md_line(t.course_name)
+                clean_dl = _collapse_md_line(t.deadline_text)
+                title_part = f"[{clean_title}]({safe_url})" if safe_url else clean_title
                 dl_part = (
-                    f"{t.deadline_text}（{countdown}）"
+                    f"{clean_dl}（{countdown}）"
                     if t.deadline_ts is not None
-                    else t.deadline_text
+                    else clean_dl
                 )
                 if t.source == "yuketang" and t.custom_deadline_override:
                     dl_part += " [已改时间]"
-                note_part = f" · 备注：{t.note}" if t.note.strip() else ""
+                clean_note = _collapse_md_line(t.note)
+                note_part = f" · 备注：{clean_note}" if clean_note else ""
                 lines.append(
-                    f"- [ ] **[{src_label}]** {t.course_name} · {t.category}：{title_part}"
+                    f"- [ ] **[{src_label}]** {clean_course} · {t.category}：{title_part}"
                     f" — 截止：{dl_part} · 状态：{_done_badge_text(t)}{note_part}"
                 )
             lines.append("")
@@ -620,11 +644,16 @@ def render_todo_markdown(
         lines.append("")
         for t in done:
             src_label = "雨课堂" if t.source == "yuketang" else "自定义"
-            title_part = f"[{t.title}]({t.url})" if t.url else t.title
-            note_part = f" · 备注：{t.note}" if t.note.strip() else ""
+            safe_url = sanitize_http_url(t.url)
+            clean_title = _collapse_md_line(t.title)
+            clean_course = _collapse_md_line(t.course_name)
+            clean_dl = _collapse_md_line(t.deadline_text)
+            title_part = f"[{clean_title}]({safe_url})" if safe_url else clean_title
+            clean_note = _collapse_md_line(t.note)
+            note_part = f" · 备注：{clean_note}" if clean_note else ""
             lines.append(
-                f"- [x] **[{src_label}]** {t.course_name} · {t.category}：{title_part}"
-                f" — 截止：{t.deadline_text} · {_done_badge_text(t)}{note_part}"
+                f"- [x] **[{src_label}]** {clean_course} · {t.category}：{title_part}"
+                f" — 截止：{clean_dl} · {_done_badge_text(t)}{note_part}"
             )
         lines.append("")
 

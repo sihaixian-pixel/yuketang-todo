@@ -15,6 +15,8 @@
   let pollTimer = null;
   let toastTimer = null;
   let userOpenedLogs = false;
+  let editInitialDeadline = "";
+  let editDeadlineDirty = false;
 
   const ui = {
     courseFilter: "all", // "all" | "custom_only" | classroom_id
@@ -85,6 +87,17 @@
   function formatIsoShort(iso) {
     if (!iso) return "";
     return iso.replace("T", " ").slice(0, 16);
+  }
+
+  function safeHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol === "http:" || u.protocol === "https:") return u.href;
+    } catch {
+      return "";
+    }
+    return "";
   }
 
   function openModal(id) {
@@ -302,11 +315,12 @@
     }
 
     const actions = [];
-    if (task.url) {
+    const safeUrl = safeHttpUrl(task.url);
+    if (safeUrl) {
       actions.push(
         el("a", {
           className: "task-action-btn primary-link",
-          href: task.url,
+          href: safeUrl,
           target: "_blank",
           rel: "noopener noreferrer",
           text: task.source === "yuketang" ? "去雨课堂 ↗" : "打开链接 ↗",
@@ -481,6 +495,12 @@
 
   function renderAll() {
     if (!appState) return;
+    if (ui.courseFilter !== "all" && ui.courseFilter !== "custom_only") {
+      const stillTracked = appState.courses.some(
+        (c) => c.tracked && c.classroom_id === ui.courseFilter
+      );
+      if (!stillTracked) ui.courseFilter = "all";
+    }
     renderHeaderAndStats();
     renderCourseSidebar();
     renderTaskGroups();
@@ -501,6 +521,8 @@
         if (prevRunning) {
           if (appState.sync_job.last_error) {
             showToast(appState.sync_job.last_error);
+          } else if (appState.sync_job.action === "login:yuketang") {
+            showToast("长江雨课堂登录成功，会话已保存");
           } else {
             showToast(appState.meta.last_sync_message || "同步已完成");
           }
@@ -564,7 +586,9 @@
     $("edit-course-name").disabled = isYkt;
     $("edit-category").value = task.category;
     $("edit-category").disabled = isYkt;
-    $("edit-deadline").value = toDatetimeLocalValue(task.deadline_ts);
+    editInitialDeadline = toDatetimeLocalValue(task.deadline_ts);
+    editDeadlineDirty = false;
+    $("edit-deadline").value = editInitialDeadline;
     $("edit-url").value = task.url || "";
     $("edit-url-field").classList.toggle("hidden", isYkt);
     $("edit-note").value = task.note || "";
@@ -778,8 +802,16 @@
       }
     });
 
+    $("edit-deadline").addEventListener("input", () => {
+      editDeadlineDirty = true;
+    });
+    $("edit-deadline").addEventListener("change", () => {
+      editDeadlineDirty = true;
+    });
+
     $("edit-clear-deadline-btn").addEventListener("click", () => {
       $("edit-deadline").value = "";
+      editDeadlineDirty = true;
     });
 
     $("edit-reset-deadline-btn").addEventListener("click", async () => {
@@ -815,8 +847,8 @@
       e.preventDefault();
       const id = $("edit-task-id").value;
       const source = $("edit-task-source").value;
+      const currentDeadline = $("edit-deadline").value;
       const body = {
-        deadline: $("edit-deadline").value,
         note: $("edit-note").value,
       };
       if (source === "custom") {
@@ -824,6 +856,9 @@
         body.course_name = $("edit-course-name").value.trim() || "其他任务";
         body.category = $("edit-category").value;
         body.url = $("edit-url").value.trim();
+        body.deadline = currentDeadline;
+      } else if (editDeadlineDirty || currentDeadline !== editInitialDeadline) {
+        body.deadline = currentDeadline;
       }
       try {
         await api(`/api/tasks/${encodeURIComponent(id)}`, { method: "PATCH", body });

@@ -15,12 +15,14 @@ from .browser import (
 )
 from .models import (
     LOCAL_TZ,
+    NO_DEADLINE_TEXT,
     VIDEO_CATEGORY,
     CourseMeta,
     TaskItem,
     make_yuketang_task_id,
     normalize_title,
     parse_deadline,
+    sanitize_http_url,
 )
 from .storage import AppState, AppStorage
 from .sync_engine import CollectedSyncBatch
@@ -319,7 +321,8 @@ def parse_learn_activities(
 
         done_flag, status_text = evaluate_completion(raw)
         ambiguous = done_flag is None
-        platform_done = bool(done_flag)
+        # Preserve tri-state bool | None so cached confirmed completions are never clobbered by ambiguous list items
+        platform_done: bool | None = done_flag
 
         deadline_ts, deadline_text = parse_deadline(_extract_deadline_raw(raw), now=now_ts)
 
@@ -332,8 +335,9 @@ def parse_learn_activities(
             or ""
         )
         url = f"{base}/v2/web/studentLog/{cid}" if cid else f"{base}/v2/web/index"
-        if isinstance(raw.get("url"), str) and raw["url"].startswith("http"):
-            url = raw["url"]
+        safe_raw_url = sanitize_http_url(raw.get("url"))
+        if safe_raw_url:
+            url = safe_raw_url
 
         items.append(
             TaskItem(
@@ -353,7 +357,7 @@ def parse_learn_activities(
                     "type": act_type,
                     "layer": "learn_log",
                     "needs_detail": bool(
-                        not platform_done
+                        not bool(platform_done)
                         and category != VIDEO_CATEGORY
                         and (ambiguous or deadline_ts is None)
                     ),
@@ -493,6 +497,20 @@ def parse_mooc_chapters_and_schedule(
     return tasks, video_done, video_total
 
 
+def _merge_status_into(prev: TaskItem, other: TaskItem) -> None:
+    if other.platform_done is True and prev.platform_done is not True:
+        prev.platform_done = True
+        prev.platform_status = other.platform_status or "已完成"
+        prev.extra["needs_detail"] = False
+    elif prev.platform_done is None and other.platform_done is not None:
+        prev.platform_done = other.platform_done
+        if other.platform_status:
+            prev.platform_status = other.platform_status
+    if prev.platform_deadline_ts is None and other.platform_deadline_ts is not None:
+        prev.platform_deadline_ts = other.platform_deadline_ts
+        prev.platform_deadline_text = other.platform_deadline_text
+
+
 def merge_course_layers(
     learn_tasks: list[TaskItem],
     mooc_tasks: list[TaskItem],
@@ -500,46 +518,40 @@ def merge_course_layers(
     """Merge learn-log items (primary) with MOOC chapter/schedule items without duplication."""
     merged: list[TaskItem] = []
     by_raw_id: dict[str, TaskItem] = {}
-    by_norm_title: dict[str, TaskItem] = {}
+    by_cat_title: dict[tuple[bool, str], TaskItem] = {}
 
     for item in learn_tasks:
-        key_title = normalize_title(item.title)
-        prev = by_raw_id.get(item.raw_id) if item.raw_id else None
-        if prev is None and key_title:
-            prev = by_norm_title.get(key_title)
+        is_video = item.category == VIDEO_CATEGORY
+        key_title = (is_video, normalize_title(item.title))
+        # Within learn_tasks, deduplicate by raw_id when present; only fall back to title if raw_id is empty
+        if item.raw_id:
+            prev = by_raw_id.get(item.raw_id)
+        else:
+            prev = by_cat_title.get(key_title) if key_title[1] else None
+
         if prev is None:
             merged.append(item)
             if item.raw_id:
                 by_raw_id[item.raw_id] = item
-            if key_title:
-                by_norm_title[key_title] = item
+            if key_title[1] and key_title not in by_cat_title:
+                by_cat_title[key_title] = item
         else:
-            if item.platform_done and not prev.platform_done:
-                prev.platform_done = True
-                prev.platform_status = item.platform_status
-            if prev.platform_deadline_ts is None and item.platform_deadline_ts is not None:
-                prev.platform_deadline_ts = item.platform_deadline_ts
-                prev.platform_deadline_text = item.platform_deadline_text
+            _merge_status_into(prev, item)
 
     for mitem in mooc_tasks:
-        key_title = normalize_title(mitem.title)
+        is_video = mitem.category == VIDEO_CATEGORY
+        key_title = (is_video, normalize_title(mitem.title))
         prev = by_raw_id.get(mitem.raw_id) if mitem.raw_id else None
-        if prev is None and key_title:
-            prev = by_norm_title.get(key_title)
-        if prev is not None:
-            if mitem.platform_done and not prev.platform_done:
-                prev.platform_done = True
-                prev.platform_status = mitem.platform_status or "已完成"
-                prev.extra["needs_detail"] = False
-            if prev.platform_deadline_ts is None and mitem.platform_deadline_ts is not None:
-                prev.platform_deadline_ts = mitem.platform_deadline_ts
-                prev.platform_deadline_text = mitem.platform_deadline_text
+        if prev is None and key_title[1]:
+            prev = by_cat_title.get(key_title)
+        if prev is not None and (prev.category == VIDEO_CATEGORY) == is_video:
+            _merge_status_into(prev, mitem)
         else:
             merged.append(mitem)
             if mitem.raw_id:
                 by_raw_id[mitem.raw_id] = mitem
-            if key_title:
-                by_norm_title[key_title] = mitem
+            if key_title[1] and key_title not in by_cat_title:
+                by_cat_title[key_title] = mitem
 
     return merged
 
@@ -588,14 +600,15 @@ def parse_dom_rows(
             title = lines[1][:80]
 
         deadline_ts, deadline_text = parse_deadline(text, now=now_ts)
+        if deadline_ts is None:
+            deadline_text = NO_DEADLINE_TEXT
 
-        href = str(row.get("href") or "")
+        href = str(row.get("href") or "").strip()
         if href.startswith("/"):
             url = f"{base}{href}"
-        elif href.startswith("http"):
-            url = href
         else:
-            url = f"{base}/v2/web/studentLog/{cid}" if cid else f"{base}/v2/web/index"
+            safe_href = sanitize_http_url(href)
+            url = safe_href if safe_href else (f"{base}/v2/web/studentLog/{cid}" if cid else f"{base}/v2/web/index")
 
         if platform_done:
             m_done = _DONE_TEXT_RE.search(text)
@@ -657,18 +670,17 @@ def _fetch_json_in_page(
     return None
 
 
-def _extract_activities_from_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+def _extract_activities_from_payload(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], bool | None]:
     data = payload.get("data")
-    has_more = False
     if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)], False
+        return [x for x in data if isinstance(x, dict)], None
     if isinstance(data, dict):
-        has_more = bool(data.get("has_more"))
+        has_more: bool | None = bool(data["has_more"]) if "has_more" in data else None
         for key in ("activities", "list", "items", "logs"):
             val = data.get(key)
             if isinstance(val, list):
                 return [x for x in val if isinstance(x, dict)], has_more
-    return [], False
+    return [], None
 
 
 def _extract_dom_rows(page: Page) -> list[dict[str, Any]]:
@@ -844,6 +856,8 @@ def _scan_with_context(
         log_cb(f"[长江雨课堂] ({idx}/{len(tracked_courses)}) 正在扫描：{cname}")
 
         course_activities: list[dict[str, Any]] = []
+        api_first_page_ok = False
+        pagination_truncated = False
         for page_no in range(30):
             api_path = (
                 f"/v2/api/web/logs/learn/{cid}?actype=-1&page={page_no}&offset=20&sort=-1"
@@ -851,14 +865,18 @@ def _scan_with_context(
             payload = _fetch_json_in_page(page, api_path, classroom_id=cid)
             if not payload:
                 break
+            if page_no == 0:
+                api_first_page_ok = True
             batch, has_more = _extract_activities_from_payload(payload)
             if not batch:
                 break
             course_activities.extend(batch)
             if len(debug_snapshot["sample_activities"]) < 12:
                 debug_snapshot["sample_activities"].extend(batch[:3])
-            if not has_more and len(batch) < 20:
+            if has_more is False or (has_more is None and len(batch) < 20):
                 break
+            if page_no == 29:
+                pagination_truncated = True
             time.sleep(0.2)
 
         learn_tasks = parse_learn_activities(
@@ -903,6 +921,7 @@ def _scan_with_context(
         course_tasks = merge_course_layers(learn_tasks, mooc_tasks)
 
         # Layer 4: per-course DOM fallback ONLY when API yielded zero tasks
+        dom_failed = False
         if not course_tasks:
             debug_snapshot["dom_fallback_courses"].append(cname)
             captured: list[dict[str, Any]] = []
@@ -949,6 +968,7 @@ def _scan_with_context(
                 )
                 course_tasks = merge_course_layers(cap_tasks, dom_tasks)
             except Exception as exc:
+                dom_failed = True
                 warnings.append(f"{cname} 页面兜底读取失败：{exc}")
             finally:
                 try:
@@ -956,7 +976,9 @@ def _scan_with_context(
                 except Exception:
                     pass
 
-        scanned_course_ids.add(cid)
+        scan_clean = (api_first_page_ok or not dom_failed) and not pagination_truncated
+        if scan_clean:
+            scanned_course_ids.add(cid)
         all_tasks.extend(course_tasks)
         time.sleep(0.2)
 
@@ -988,7 +1010,10 @@ def collect_yuketang(
     force_visible: bool = False,
 ) -> CollectedSyncBatch:
     base_url = str(config.get("yuketang_base_url") or "https://changjiang.yuketang.cn").rstrip("/")
-    use_headless = bool(config.get("headless_sync", True)) and not force_visible
+    # Background/non-interactive sync MUST always stay headless so it never pops up surprise Edge windows
+    use_headless = (not interactive_fallback) or (
+        bool(config.get("headless_sync", True)) and not force_visible
+    )
 
     if use_headless:
         with open_persistent_context(storage, config, log_cb=log_cb, headless=True) as context:

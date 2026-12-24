@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
+import socket
 import sys
 import threading
 from datetime import datetime
@@ -26,6 +28,7 @@ from .models import (
     parse_deadline,
     render_csv,
     render_todo_markdown,
+    sanitize_http_url,
     sort_tasks,
 )
 from .storage import ALLOWED_CONFIG_KEYS, AppState, AppStorage
@@ -214,7 +217,7 @@ def run_sync_once(
 
 
 class YuketangHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
@@ -222,11 +225,20 @@ class YuketangHTTPServer(ThreadingHTTPServer):
         handler_cls: type[BaseHTTPRequestHandler],
         scheduler: AutoSyncScheduler,
     ) -> None:
-        super().__init__(server_address, handler_cls)
         self.scheduler = scheduler
+        super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
     def server_close(self) -> None:
-        self.scheduler.stop()
+        if hasattr(self, "scheduler") and self.scheduler is not None:
+            self.scheduler.stop()
         super().server_close()
 
 
@@ -295,6 +307,34 @@ def create_server(
             body = self.rfile.read(length)
             data = json.loads(body.decode("utf-8"))
             return data if isinstance(data, dict) else {}
+
+        def _check_local_origin(self) -> bool:
+            """Prevent cross-site CSRF calls against the localhost API."""
+            actual_port = self.server.server_address[1]
+            allowed_hosts = {
+                f"127.0.0.1:{actual_port}",
+                f"localhost:{actual_port}",
+                f"[::1]:{actual_port}",
+                "127.0.0.1",
+                "localhost",
+            }
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr and host_hdr not in allowed_hosts:
+                self._send_json({"error": "Forbidden host"}, status=403)
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                origin_host = (parsed_origin.hostname or "").lower()
+                origin_port = parsed_origin.port
+                if (
+                    parsed_origin.scheme.lower() != "http"
+                    or origin_host not in {"127.0.0.1", "localhost", "::1"}
+                    or (origin_port is not None and origin_port != actual_port)
+                ):
+                    self._send_json({"error": "Forbidden origin"}, status=403)
+                    return False
+            return True
 
         def _serve_static(self, rel_path: str) -> None:
             static_root = STATIC_DIR.resolve()
@@ -393,6 +433,8 @@ def create_server(
             self._send_json({"error": "Not found"}, status=404)
 
         def do_POST(self) -> None:
+            if not self._check_local_origin():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             try:
@@ -446,7 +488,11 @@ def create_server(
                 course_id = str(body.get("course_id") or "").strip()
                 course_name = str(body.get("course_name") or "").strip()
                 category = str(body.get("category") or "线下作业").strip() or "线下作业"
-                url = str(body.get("url") or "").strip()
+                raw_url = str(body.get("url") or "").strip()
+                url = sanitize_http_url(raw_url)
+                if raw_url and not url:
+                    self._send_json({"error": "链接仅支持 http:// 或 https:// 网址"}, status=400)
+                    return
                 note = str(body.get("note") or "").strip()
                 dl_ts, dl_text = parse_deadline(body.get("deadline"))
 
@@ -574,7 +620,8 @@ def create_server(
                 return
 
             if path == "/api/config":
-                updates = {k: v for k, v in body.items() if k in ALLOWED_CONFIG_KEYS}
+                writable_keys = ALLOWED_CONFIG_KEYS - {"server_host"}
+                updates = {k: v for k, v in body.items() if k in writable_keys}
                 try:
                     new_cfg = storage.save_config(updates)
                     scheduler.notify_config_changed()
@@ -593,6 +640,8 @@ def create_server(
             self._send_json({"error": "Not found"}, status=404)
 
         def do_PATCH(self) -> None:
+            if not self._check_local_origin():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             try:
@@ -603,6 +652,12 @@ def create_server(
 
             if path.startswith("/api/tasks/"):
                 task_id = unquote(path[len("/api/tasks/") :])
+
+                if "url" in body:
+                    raw_patch_url = str(body["url"] or "").strip()
+                    if raw_patch_url and not sanitize_http_url(raw_patch_url):
+                        self._send_json({"error": "链接仅支持 http:// 或 https:// 网址"}, status=400)
+                        return
 
                 def _patch_task(state: AppState) -> TaskItem | None:
                     for t in state.tasks:
@@ -621,10 +676,17 @@ def create_server(
                                 cname = str(body["course_name"] or "").strip()
                                 if cname:
                                     t.course_name = cname
+                                    if "course_id" not in body:
+                                        matched_cid = ""
+                                        for c in state.courses.values():
+                                            if c.course_name == cname:
+                                                matched_cid = c.classroom_id
+                                                break
+                                        t.course_id = matched_cid
                             if "category" in body and str(body["category"]).strip():
                                 t.category = str(body["category"]).strip()
                             if "url" in body:
-                                t.url = str(body["url"] or "").strip()
+                                t.url = sanitize_http_url(body["url"])
                             if "deadline" in body:
                                 dl_ts, dl_text = parse_deadline(body["deadline"])
                                 t.custom_deadline_ts = dl_ts
@@ -688,6 +750,8 @@ def create_server(
             self._send_json({"error": "Not found"}, status=404)
 
         def do_DELETE(self) -> None:
+            if not self._check_local_origin():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)

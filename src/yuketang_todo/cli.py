@@ -65,7 +65,8 @@ def _open_browser_url(url: str) -> None:
 
 def _is_server_alive(url: str) -> bool:
     try:
-        with urllib.request.urlopen(f"{url}/api/state", timeout=1.5) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"{url}/api/state", timeout=1.5) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -211,10 +212,15 @@ def main(argv: list[str] | None = None) -> int:
         cfg = storage.load_config()
         bind_host = host if host is not None else str(cfg.get("server_host") or "127.0.0.1")
         bind_port = port if port is not None else int(cfg.get("server_port") or 8770)
+        existing_url = f"http://{bind_host}:{bind_port}"
+        if _is_server_alive(existing_url):
+            print(f"雨课堂学习待办已在运行，正在为你打开窗口：{existing_url}")
+            if not no_browser:
+                _open_browser_url(existing_url)
+            return 0
         try:
             server = create_server(storage, host=bind_host, port=bind_port)
         except OSError:
-            existing_url = f"http://{bind_host}:{bind_port}"
             if _is_server_alive(existing_url):
                 print(f"雨课堂学习待办已在运行，正在为你打开窗口：{existing_url}")
                 if not no_browser:
