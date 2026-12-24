@@ -17,6 +17,8 @@
   let userOpenedLogs = false;
   let editInitialDeadline = "";
   let editDeadlineDirty = false;
+  let coursePickSelection = new Set();
+  let coursePickQuery = "";
 
   const ui = {
     courseFilter: "all", // "all" | "custom_only" | classroom_id
@@ -117,9 +119,11 @@
   function isTaskVisibleBySettings(task) {
     if (!appState) return true;
     const includeVideo = Boolean(appState.config.include_video_tasks);
-    if (task.source === "yuketang") {
+    if (task.course_id) {
       const course = appState.courses.find((c) => c.classroom_id === task.course_id);
       if (course && !course.tracked) return false;
+    }
+    if (task.source === "yuketang") {
       if (task.category === VIDEO_CATEGORY && !includeVideo) return false;
     }
     return true;
@@ -182,11 +186,19 @@
     });
 
     const tracked = appState.courses.filter((c) => c.tracked);
+    const totalCourses = appState.courses.length;
+    const countEl = $("sidebar-tracked-count");
+    if (countEl) {
+      countEl.textContent = totalCourses > 0 ? `已选 ${tracked.length}/${totalCourses}` : "";
+    }
     if (tracked.length === 0) {
       list.appendChild(
         el("div", {
           className: "sidebar-empty",
-          text: "还没有跟踪中的雨课堂课程。点击右上角「登录雨课堂」并同步，即可自动读取每门课的完成进度。",
+          text:
+            totalCourses > 0
+              ? "当前未勾选任何统计科目。点击右上角「选择科目」勾选本学期课程。"
+              : "还没有跟踪中的雨课堂课程。点击右上角「登录雨课堂」并同步，即可自动读取每门课的完成进度。",
         })
       );
     } else {
@@ -609,51 +621,78 @@
     openModal("edit-modal");
   }
 
+  function updateCoursePickSummary() {
+    const total = appState ? appState.courses.length : 0;
+    const picked = appState
+      ? appState.courses.filter((c) => coursePickSelection.has(c.classroom_id)).length
+      : 0;
+    $("course-pick-summary").textContent = `已选 ${picked} / ${total} 门科目`;
+  }
+
   function renderCoursesModalList() {
     const list = $("course-mgr-list");
     list.textContent = "";
     if (!appState.courses.length) {
-      list.appendChild(el("div", { className: "muted-text", text: "还没有同步到任何课程。" }));
-    } else {
-      for (const c of appState.courses) {
-        const sub = [
-          c.teacher_name ? `教师：${c.teacher_name}` : "",
-          `作业 ${c.hw_done}/${c.hw_total}`,
-          c.video_total > 0 ? `视频 ${c.video_done}/${c.video_total}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        const toggleBtn = el("button", {
-          type: "button",
-          className: c.tracked ? "btn btn-sm btn-secondary" : "btn btn-sm btn-primary",
-          text: c.tracked ? "隐藏该课程" : "恢复跟踪",
-          onClick: async () => {
-            try {
-              await api(`/api/courses/${encodeURIComponent(c.classroom_id)}`, {
-                method: "PATCH",
-                body: { tracked: !c.tracked },
-              });
-              await refreshState();
-              renderCoursesModalList();
-            } catch (err) {
-              showToast(err.message);
-            }
-          },
-        });
-        list.appendChild(
-          el("div", { className: "mgr-row" }, [
-            el("div", { className: "mgr-row-info" }, [
-              el("div", { className: "mgr-row-title", text: c.course_name + (c.tracked ? "" : "（已隐藏）") }),
-              el("div", { className: "mgr-row-sub", text: sub }),
-            ]),
-            toggleBtn,
-          ])
-        );
-      }
+      list.appendChild(el("div", { className: "muted-text", text: "还没有同步到任何科目，请先点击「一键同步」。" }));
+      updateCoursePickSummary();
+      return;
     }
+    const q = coursePickQuery.trim().toLowerCase();
+    const visibleCourses = appState.courses.filter((c) => {
+      if (!q) return true;
+      return `${c.course_name} ${c.teacher_name || ""}`.toLowerCase().includes(q);
+    });
+    if (!visibleCourses.length) {
+      list.appendChild(el("div", { className: "muted-text", text: "没有匹配搜索条件的科目。" }));
+      updateCoursePickSummary();
+      return;
+    }
+    for (const c of visibleCourses) {
+      const checked = coursePickSelection.has(c.classroom_id);
+      const sub = [
+        c.teacher_name ? `教师：${c.teacher_name}` : "",
+        `作业 ${c.hw_done}/${c.hw_total}`,
+        c.pending_count > 0 ? `未完成 ${c.pending_count}` : "无未完成",
+        c.video_total > 0 ? `视频 ${c.video_done}/${c.video_total}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+
+      const checkbox = el("input", {
+        type: "checkbox",
+        checked,
+        onChange: (e) => {
+          if (e.target.checked) coursePickSelection.add(c.classroom_id);
+          else coursePickSelection.delete(c.classroom_id);
+          row.classList.toggle("selected", e.target.checked);
+          updateCoursePickSummary();
+        },
+      });
+      const row = el(
+        "label",
+        {
+          className: `course-pick-row${checked ? " selected" : ""}`,
+          dataset: { cid: c.classroom_id },
+        },
+        [
+          checkbox,
+          el("div", { className: "mgr-row-info" }, [
+            el("div", { className: "mgr-row-title", text: c.course_name }),
+            el("div", { className: "mgr-row-sub", text: sub }),
+          ]),
+        ]
+      );
+      list.appendChild(row);
+    }
+    updateCoursePickSummary();
   }
 
   function openCoursesModal() {
+    coursePickSelection = new Set(
+      appState.courses.filter((c) => c.tracked).map((c) => c.classroom_id)
+    );
+    coursePickQuery = "";
+    $("course-pick-search").value = "";
     renderCoursesModalList();
     openModal("courses-modal");
   }
@@ -737,6 +776,48 @@
     });
     $("btn-settings").addEventListener("click", openSettingsModal);
     $("btn-manage-courses").addEventListener("click", openCoursesModal);
+    $("btn-top-pick-courses").addEventListener("click", openCoursesModal);
+
+    $("course-pick-search").addEventListener("input", (e) => {
+      coursePickQuery = e.target.value;
+      renderCoursesModalList();
+    });
+    $("btn-pick-all").addEventListener("click", () => {
+      coursePickSelection = new Set(appState.courses.map((c) => c.classroom_id));
+      renderCoursesModalList();
+    });
+    $("btn-pick-none").addEventListener("click", () => {
+      coursePickSelection = new Set();
+      renderCoursesModalList();
+    });
+    $("btn-pick-pending").addEventListener("click", () => {
+      coursePickSelection = new Set(
+        appState.courses.filter((c) => c.pending_count > 0).map((c) => c.classroom_id)
+      );
+      renderCoursesModalList();
+    });
+    $("btn-pick-recent").addEventListener("click", () => {
+      const cutoff = Math.floor(Date.now() / 1000) - 180 * 86400;
+      coursePickSelection = new Set(
+        appState.courses
+          .filter((c) => !c.last_activity_ts || c.last_activity_ts >= cutoff)
+          .map((c) => c.classroom_id)
+      );
+      renderCoursesModalList();
+    });
+    $("btn-save-courses").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/courses/tracked", {
+          method: "POST",
+          body: { tracked_ids: Array.from(coursePickSelection) },
+        });
+        showToast(`已更新统计科目：已选 ${res.tracked_count} / ${res.total_count} 门`);
+        closeModal("courses-modal");
+        await refreshState();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
 
     $("btn-shutdown").addEventListener("click", async () => {
       if (!window.confirm("确定关闭本地雨课堂待办后台服务吗？")) return;
@@ -872,17 +953,6 @@
         showToast("修改已保存");
         closeModal("edit-modal");
         await refreshState();
-      } catch (err) {
-        showToast(err.message);
-      }
-    });
-
-    $("btn-hide-inactive").addEventListener("click", async () => {
-      try {
-        const res = await api("/api/courses/hide-inactive", { method: "POST", body: { days: 180 } });
-        showToast(res.hidden_count > 0 ? `已隐藏 ${res.hidden_count} 门往期旧课` : "没有超过 180 天无活动的课程");
-        await refreshState();
-        renderCoursesModalList();
       } catch (err) {
         showToast(err.message);
       }

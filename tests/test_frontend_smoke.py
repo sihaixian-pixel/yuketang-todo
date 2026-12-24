@@ -100,3 +100,62 @@ def test_frontend_renders_todos_escapes_xss_quick_adds_and_edits_deadline(tmp_pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_frontend_subject_selector_modal_filters_stats_and_tasks(tmp_path):
+    st = AppStorage(tmp_path)
+    st.save_state(
+        AppState(
+            courses={
+                "c1": CourseMeta(classroom_id="c1", course_name="有机化学", tracked=True),
+                "c2": CourseMeta(classroom_id="c2", course_name="大学物理", tracked=True),
+            },
+            tasks=[
+                TaskItem(
+                    id="ykt:1",
+                    source="yuketang",
+                    course_id="c1",
+                    course_name="有机化学",
+                    raw_id="1",
+                    title="有机作业",
+                    category="作业",
+                    platform_done=False,
+                ),
+                TaskItem(
+                    id="ykt:2",
+                    source="yuketang",
+                    course_id="c2",
+                    course_name="大学物理",
+                    raw_id="2",
+                    title="大物作业",
+                    category="作业",
+                    platform_done=False,
+                ),
+            ],
+        )
+    )
+    srv = create_server(st, host="127.0.0.1", port=0, enable_scheduler=False)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 840})
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+            page.wait_for_selector('.task-card[data-id="ykt:2"]')
+            assert page.locator("#stat-pending").inner_text() == "2"
+
+            # Open subject selector, uncheck 大学物理, save
+            page.click("#btn-manage-courses")
+            page.wait_for_selector("#courses-modal.open")
+            page.locator('.course-pick-row[data-cid="c2"] input[type="checkbox"]').uncheck()
+            page.click("#btn-save-courses")
+            page.wait_for_selector("#courses-modal.open", state="hidden")
+
+            assert page.locator("#stat-pending").inner_text() == "1"
+            assert page.locator('.task-card[data-id="ykt:1"]').count() == 1
+            assert page.locator('.task-card[data-id="ykt:2"]').count() == 0
+            browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -599,6 +599,32 @@ def create_server(
                 self._send_json({"ok": True, "restored": restored})
                 return
 
+            if path == "/api/courses/tracked":
+                raw_ids = body.get("tracked_ids")
+                if not isinstance(raw_ids, list):
+                    self._send_json({"error": "tracked_ids 必须为数组"}, status=400)
+                    return
+                selected = {str(x).strip() for x in raw_ids if str(x).strip()}
+
+                def _set_tracked(state: AppState) -> tuple[list[str], int]:
+                    tracked_ids: list[str] = []
+                    for c in state.courses.values():
+                        c.tracked = c.classroom_id in selected
+                        if c.tracked:
+                            tracked_ids.append(c.classroom_id)
+                    return tracked_ids, len(state.courses)
+
+                _, (tracked_ids, total_count) = storage.mutate_state(_set_tracked)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "tracked_ids": tracked_ids,
+                        "tracked_count": len(tracked_ids),
+                        "total_count": total_count,
+                    }
+                )
+                return
+
             if path == "/api/courses/hide-inactive":
                 days = max(1, int(body.get("days") or 180))
                 cutoff_ts = int(datetime.now(LOCAL_TZ).timestamp()) - days * 86400

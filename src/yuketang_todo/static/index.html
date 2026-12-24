@@ -63,7 +63,10 @@
       </div>
       <div class="ledger-cell ledger-cell-wide">
         <div class="ledger-progress-head">
-          <span class="ledger-label">雨课堂作业总完成率</span>
+          <div class="ledger-progress-title">
+            <span class="ledger-label">雨课堂作业总完成率</span>
+            <button type="button" class="btn-link" id="btn-top-pick-courses">选择统计科目</button>
+          </div>
           <span class="ledger-ratio" id="stat-overall-ratio">0/0 · 0%</span>
         </div>
         <div class="progress-track">
@@ -77,8 +80,11 @@
       <!-- Left Sidebar: Course Progress -->
       <aside class="sidebar" aria-label="课程完成情况">
         <div class="sidebar-header">
-          <h2 class="sidebar-title">课程完成情况</h2>
-          <button type="button" class="btn-link" id="btn-manage-courses">管理课程</button>
+          <h2 class="sidebar-title">
+            课程完成情况
+            <span class="sidebar-tracked-count" id="sidebar-tracked-count"></span>
+          </h2>
+          <button type="button" class="btn-link" id="btn-manage-courses">选择科目</button>
         </div>
 
         <nav class="scope-nav">
@@ -266,23 +272,32 @@
     </div>
   </div>
 
-  <!-- Course Manager Modal -->
+  <!-- Course Selector Modal -->
   <div class="modal-backdrop" id="courses-modal" aria-hidden="true">
     <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="courses-modal-title">
       <div class="modal-header">
-        <h3 id="courses-modal-title">管理跟踪课程</h3>
+        <h3 id="courses-modal-title">选择需要统计的科目</h3>
         <button type="button" class="btn-icon modal-close" data-close="courses-modal" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
-        <div class="course-mgr-bar">
-          <p class="muted-text">关闭往期旧课程后，下次同步将直接跳过这些课程，待办清单和统计也会隐藏它们（随时可重新开启）。</p>
-          <button type="button" class="btn btn-sm btn-secondary" id="btn-hide-inactive">一键隐藏 180 天无活动旧课</button>
+        <p class="muted-text">勾选需要纳入待办清单、顶部统计、完成率与自动同步的科目；取消勾选的科目会暂时隐藏且不再拖慢同步，随时可重新勾回。</p>
+        <div class="course-pick-toolbar">
+          <input type="search" id="course-pick-search" class="input-search course-pick-search" placeholder="搜索科目名称或任课教师..." />
+          <div class="course-pick-quick">
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-all">全选</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-none">全不选</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-pending">仅选有待办</button>
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-recent">仅选近180天活跃</button>
+          </div>
         </div>
         <div class="course-mgr-list" id="course-mgr-list"></div>
       </div>
       <div class="modal-footer">
-        <div></div>
-        <button type="button" class="btn btn-primary modal-close" data-close="courses-modal">完成</button>
+        <span class="muted-text" id="course-pick-summary">已选 0 / 0 门科目</span>
+        <div class="modal-footer-right">
+          <button type="button" class="btn btn-secondary modal-close" data-close="courses-modal">取消</button>
+          <button type="button" class="btn btn-primary" id="btn-save-courses">保存选择</button>
+        </div>
       </div>
     </div>
   </div>

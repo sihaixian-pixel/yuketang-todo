@@ -187,3 +187,83 @@ def test_background_sync_auth_expired_sets_flag_without_interactive_fallback(tmp
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_batch_select_tracked_courses_updates_stats_and_todo_md(tmp_path):
+    st = AppStorage(tmp_path)
+    from yuketang_todo.storage import AppState
+
+    st.save_state(
+        AppState(
+            courses={
+                "c1": CourseMeta(classroom_id="c1", course_name="有机化学", tracked=True),
+                "c2": CourseMeta(classroom_id="c2", course_name="物理化学", tracked=True),
+                "c3": CourseMeta(classroom_id="c3", course_name="毛概", tracked=True),
+            },
+            tasks=[
+                TaskItem(
+                    id="ykt:1",
+                    source="yuketang",
+                    course_id="c1",
+                    course_name="有机化学",
+                    title="有机作业1",
+                    category="作业",
+                    platform_done=False,
+                ),
+                TaskItem(
+                    id="ykt:2",
+                    source="yuketang",
+                    course_id="c2",
+                    course_name="物理化学",
+                    title="物化作业1",
+                    category="作业",
+                    platform_done=True,
+                ),
+                TaskItem(
+                    id="custom:c2",
+                    source="custom",
+                    course_id="c2",
+                    course_name="物理化学",
+                    title="物化纸质报告",
+                    category="线下作业",
+                    manual_done=False,
+                ),
+                TaskItem(
+                    id="ykt:3",
+                    source="yuketang",
+                    course_id="c3",
+                    course_name="毛概",
+                    title="毛概测验",
+                    category="测验",
+                    platform_done=False,
+                ),
+            ],
+        )
+    )
+    srv = create_server(st, host="127.0.0.1", port=0, enable_scheduler=False)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Select only c1 (exclude c2 & c3 from statistics and todo.md)
+        code, raw = _req(f"{base}/api/courses/tracked", "POST", {"tracked_ids": ["c1"]})
+        assert code == 200
+        res = json.loads(raw)
+        assert res["tracked_count"] == 1
+        assert res["total_count"] == 3
+
+        _, sraw = _req(f"{base}/api/state")
+        state_payload = json.loads(sraw)
+        assert state_payload["stats"]["tracked_courses"] == 1
+        assert state_payload["stats"]["pending"] == 1
+        assert state_payload["stats"]["overall_hw_total"] == 1
+        assert state_payload["stats"]["overall_hw_done"] == 0
+
+        md = st.todo_md_path.read_text(encoding="utf-8")
+        assert "有机作业1" in md
+        assert "物化作业1" not in md
+        assert "物化纸质报告" not in md
+        assert "毛概测验" not in md
+    finally:
+        srv.shutdown()
+        srv.server_close()

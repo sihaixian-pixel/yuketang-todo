@@ -398,10 +398,11 @@ def is_task_visible_under_settings(
 ) -> bool:
     if task.id in ignored_ids:
         return False
-    if task.source == "yuketang":
+    if task.course_id:
         course = courses.get(task.course_id)
         if course is not None and not course.tracked:
             return False
+    if task.source == "yuketang":
         if task.category == VIDEO_CATEGORY and not include_video_tasks:
             return False
     return True

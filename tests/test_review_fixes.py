@@ -379,13 +379,14 @@ def test_frontend_note_only_edit_does_not_override_deadline_and_safe_href_and_co
             page.wait_for_selector("#edit-modal.open", state="hidden")
             assert page.locator('.task-card[data-id="ykt:1"] .badge-custom-time').count() == 0
 
-            # M3: Select c2 in sidebar, then hide c2 -> filter must auto-reset to "all" so ykt:1 shows
+            # M3: Select c2 in sidebar, then uncheck c2 in subject picker -> filter must auto-reset to "all" so ykt:1 shows
             page.locator(".course-item", has_text="往期课").click()
             assert page.locator('.task-card[data-id="ykt:1"]').count() == 0
             page.click("#btn-manage-courses")
             page.wait_for_selector("#courses-modal.open")
-            page.locator(".mgr-row", has_text="往期课").locator("button").click()
-            page.locator('#courses-modal .modal-close').first.click()
+            page.locator('.course-pick-row[data-cid="c2"] input[type="checkbox"]').uncheck()
+            page.click("#btn-save-courses")
+            page.wait_for_selector("#courses-modal.open", state="hidden")
             page.wait_for_selector('.task-card[data-id="ykt:1"]')
 
             # M2: Re-login toast must NOT show stale "雨课堂登录已过期"
