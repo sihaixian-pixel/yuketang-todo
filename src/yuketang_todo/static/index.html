@@ -6,7 +6,7 @@
   <title>长江雨课堂 · 学习待办看板</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
   <link rel="icon" href="/static/favicon.ico" sizes="any" />
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.1" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -369,7 +369,7 @@
     </div>
   </div>
 
-  <!-- Course Selector Modal -->
+  <!-- Course Selector / Sync Picker Modal -->
   <div class="modal-backdrop" id="courses-modal" aria-hidden="true">
     <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="courses-modal-title">
       <div class="modal-header">
@@ -379,10 +379,12 @@
         </button>
       </div>
       <div class="modal-body">
-        <p class="muted-text">勾选需要纳入待办清单、顶部统计、完成率与自动同步的科目；取消勾选的科目会暂时隐藏且不再拖慢同步，随时可重新勾回。</p>
+        <p class="muted-text" id="courses-modal-desc">勾选需要纳入待办清单、顶部统计、完成率与自动同步的科目；取消勾选的科目会暂时隐藏且不再拖慢同步，随时可重新勾回。</p>
+        <div class="course-pick-status hidden" id="course-pick-status"></div>
         <div class="course-pick-toolbar">
           <input type="search" id="course-pick-search" class="input-search course-pick-search" placeholder="搜索科目名称或任课教师..." />
           <div class="course-pick-quick">
+            <button type="button" class="btn btn-sm btn-secondary" id="btn-refresh-courses" title="仅从雨课堂快速拉取最新课程列表，不扫描作业">刷新课程列表</button>
             <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-all">全选</button>
             <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-none">全不选</button>
             <button type="button" class="btn btn-sm btn-secondary" id="btn-pick-pending">仅选有待办</button>
@@ -390,12 +392,17 @@
           </div>
         </div>
         <div class="course-mgr-list" id="course-mgr-list"></div>
+        <label class="checkbox-inline sync-track-option hidden" id="sync-update-tracked-wrap">
+          <input type="checkbox" id="sync-update-tracked" checked />
+          <span>同时更新为看板统计科目（取消勾选则仅本次临时刷新所选科目，不隐藏其他已跟踪课程）</span>
+        </label>
       </div>
       <div class="modal-footer">
         <span class="muted-text" id="course-pick-summary">已选 0 / 0 门科目</span>
         <div class="modal-footer-right">
           <button type="button" class="btn btn-secondary modal-close" data-close="courses-modal">取消</button>
           <button type="button" class="btn btn-primary" id="btn-save-courses">保存选择</button>
+          <button type="button" class="btn btn-primary hidden" id="btn-confirm-sync">开始同步所选科目</button>
         </div>
       </div>
     </div>
@@ -523,16 +530,16 @@
               <li class="help-step-card">
                 <div class="help-step-head">
                   <span class="help-step-num">2</span>
-                  <span class="help-step-title">一键同步</span>
+                  <span class="help-step-title">先选科再同步</span>
                 </div>
-                <p>点击「一键同步」，自动扫描课程列表、展开章节学习单元包，并读取作业、测验与课件的官方进度。</p>
+                <p>点击「一键同步」，首次会用 1~2 秒仅拉取课程名录（默认全不选），勾选需要同步的科目后再开始同步，只扫描你选中的课程。</p>
               </li>
               <li class="help-step-card">
                 <div class="help-step-head">
                   <span class="help-step-num">3</span>
-                  <span class="help-step-title">筛选本学期科目</span>
+                  <span class="help-step-title">随时调整统计科目</span>
                 </div>
-                <p>点击「选择科目」或「选择统计科目」，只勾选需要统计的本学期课程，往期旧课一键隐藏且不拖慢同步。</p>
+                <p>点击「选择科目」或「选择统计科目」，可随时增减看板显示的科目，或刷新雨课堂最新课程列表。</p>
               </li>
             </ol>
           </section>
@@ -571,9 +578,9 @@
                   <svg class="help-card-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
                   </svg>
-                  <span>自由选择科目与进度统计</span>
+                  <span>同步前自由选择科目（默认全不选）</span>
                 </h5>
-                <p>「选择科目」支持按课名/教师搜索及「全选 / 仅选有待办 / 近180天活跃」。未勾选科目不计入完成率、待办清单与 <code>todo.md</code>，同步时自动跳过。</p>
+                <p>点击「一键同步」先弹出选科窗口（新课程默认不勾选），支持按课名/教师搜索及「刷新课程列表 / 全选 / 全不选 / 仅选有待办 / 近180天活跃」。严格只扫描勾选科目，绝不自动全量同步。</p>
               </article>
 
               <article class="help-card">
@@ -638,7 +645,7 @@
 
       <div class="modal-footer help-modal-footer">
         <div class="help-footer-left">
-          <a class="version-link" id="help-version-link" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">v0.2.1 · GitHub 发布页 ↗</a>
+          <a class="version-link" id="help-version-link" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">v0.2.2 · GitHub 发布页 ↗</a>
           <button type="button" class="btn btn-sm btn-secondary" id="btn-check-update">
             <svg class="btn-ico btn-check-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
@@ -658,6 +665,6 @@
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=0.2.1"></script>
+  <script src="/static/app.js?v=0.2.2"></script>
 </body>
 </html>

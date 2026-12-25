@@ -95,6 +95,7 @@ def parse_yuketang_courses(
     payload: dict[str, Any],
     base_url: str,
     include_archived: bool = False,
+    default_tracked: bool = False,
 ) -> list[CourseMeta]:
     base = base_url.rstrip("/")
     raw_courses = _extract_course_list(payload)
@@ -128,7 +129,7 @@ def parse_yuketang_courses(
                 course_name=str(name).strip(),
                 teacher_name=str(teacher).strip(),
                 url=f"{base}/v2/web/studentLog/{cid_str}",
-                tracked=True,
+                tracked=default_tracked,
                 platform_archived=archived,
             )
         )
@@ -907,6 +908,104 @@ def _try_selective_detail_enrichment(
     return fetched
 
 
+def _fetch_courses_with_context(
+    context: BrowserContext,
+    base_url: str,
+    config: dict[str, Any],
+    log_cb: LogFn,
+    wait_login: bool,
+) -> CollectedSyncBatch:
+    timeout = int(config.get("login_timeout_seconds") or 240)
+    include_archived_courses = bool(config.get("include_archived_courses", False))
+
+    page = get_primary_page(context)
+    index_url = f"{base_url}/v2/web/index"
+    log_cb(f"[长江雨课堂] 正在获取课程列表 ({index_url}) ...")
+    try:
+        page.goto(index_url, wait_until="domcontentloaded", timeout=45000)
+        time.sleep(1.2)
+    except Exception as exc:
+        return CollectedSyncBatch(
+            ok=False,
+            message=f"打开长江雨课堂失败：{exc}",
+            warnings=[str(exc)],
+        )
+
+    if not is_yuketang_logged_in(page):
+        if not wait_login:
+            return CollectedSyncBatch(
+                ok=False,
+                message="雨课堂登录已过期，请点击重新登录。",
+                auth_expired=True,
+            )
+        if not wait_for_yuketang_login(page, timeout, log_cb):
+            return CollectedSyncBatch(
+                ok=False,
+                message="长江雨课堂未完成登录，已取消获取课程列表。",
+                auth_expired=True,
+            )
+
+    courses_payload = _fetch_json_in_page(page, "/v2/api/web/courses/list?identity=2")
+    if not courses_payload:
+        return CollectedSyncBatch(
+            ok=False,
+            message="无法获取长江雨课堂课程列表，请检查学校域名配置或稍后重试。",
+        )
+
+    courses = parse_yuketang_courses(
+        courses_payload,
+        base_url=base_url,
+        include_archived=include_archived_courses,
+        default_tracked=False,
+    )
+    msg = f"已获取 {len(courses)} 门课程，请勾选需要同步的科目。"
+    log_cb(f"[长江雨课堂] {msg}")
+    return CollectedSyncBatch(
+        ok=True,
+        message=msg,
+        courses=courses,
+        scanned_course_ids=set(),
+        tasks=[],
+        warnings=[],
+    )
+
+
+def fetch_yuketang_courses(
+    storage: AppStorage,
+    config: dict[str, Any],
+    existing_state: AppState,
+    log_cb: LogFn,
+    interactive_fallback: bool = True,
+    force_visible: bool = False,
+) -> CollectedSyncBatch:
+    base_url = str(config.get("yuketang_base_url") or "https://changjiang.yuketang.cn").rstrip("/")
+    use_headless = (not interactive_fallback) or (
+        bool(config.get("headless_sync", True)) and not force_visible
+    )
+
+    if use_headless:
+        with open_persistent_context(storage, config, log_cb=log_cb, headless=True) as context:
+            batch = _fetch_courses_with_context(
+                context,
+                base_url=base_url,
+                config=config,
+                log_cb=log_cb,
+                wait_login=False,
+            )
+        if not batch.auth_expired or not interactive_fallback:
+            return batch
+        log_cb("[长江雨课堂] 静默检测登录态已过期，正在打开可见 Edge 窗口以便微信扫码登录...")
+
+    with open_persistent_context(storage, config, log_cb=log_cb, headless=False) as context:
+        return _fetch_courses_with_context(
+            context,
+            base_url=base_url,
+            config=config,
+            log_cb=log_cb,
+            wait_login=interactive_fallback,
+        )
+
+
 def _scan_with_context(
     context: BrowserContext,
     base_url: str,
@@ -915,6 +1014,7 @@ def _scan_with_context(
     storage: AppStorage,
     log_cb: LogFn,
     wait_login: bool,
+    selected_course_ids: set[str] | None = None,
 ) -> CollectedSyncBatch:
     timeout = int(config.get("login_timeout_seconds") or 240)
     include_exams = bool(config.get("include_exams", True))
@@ -956,21 +1056,49 @@ def _scan_with_context(
         )
 
     courses = parse_yuketang_courses(
-        courses_payload, base_url=base_url, include_archived=include_archived_courses
+        courses_payload,
+        base_url=base_url,
+        include_archived=include_archived_courses,
+        default_tracked=False,
     )
     tracked_courses: list[CourseMeta] = []
     skipped_untracked = 0
     for c in courses:
-        prev = existing_state.courses.get(c.classroom_id)
-        if prev is not None and not prev.tracked:
-            c.tracked = False
-            skipped_untracked += 1
-            continue
-        tracked_courses.append(c)
+        if selected_course_ids is not None:
+            if c.classroom_id in selected_course_ids:
+                c.tracked = True
+                tracked_courses.append(c)
+            else:
+                c.tracked = False
+                skipped_untracked += 1
+        else:
+            prev = existing_state.courses.get(c.classroom_id)
+            if prev is not None and prev.tracked:
+                c.tracked = True
+                tracked_courses.append(c)
+            else:
+                c.tracked = False
+                skipped_untracked += 1
+
+    if not tracked_courses:
+        msg = (
+            f"已获取 {len(courses)} 门课程，但当前未勾选任何要同步的科目，已跳过扫描。"
+            if courses
+            else "未在长江雨课堂找到任何课程。"
+        )
+        log_cb(f"[长江雨课堂] {msg}")
+        return CollectedSyncBatch(
+            ok=True,
+            message=msg,
+            courses=courses,
+            scanned_course_ids=set(),
+            tasks=[],
+            warnings=warnings,
+        )
 
     log_cb(
-        f"[长江雨课堂] 共发现 {len(courses)} 门课程，本次扫描 {len(tracked_courses)} 门"
-        + (f"（已跳过 {skipped_untracked} 门隐藏课程）" if skipped_untracked else "")
+        f"[长江雨课堂] 共发现 {len(courses)} 门课程，本次仅扫描已选的 {len(tracked_courses)} 门"
+        + (f"（跳过 {skipped_untracked} 门未选课程）" if skipped_untracked else "")
         + "。"
     )
 
@@ -1216,6 +1344,7 @@ def collect_yuketang(
     log_cb: LogFn,
     interactive_fallback: bool = True,
     force_visible: bool = False,
+    selected_course_ids: set[str] | None = None,
 ) -> CollectedSyncBatch:
     base_url = str(config.get("yuketang_base_url") or "https://changjiang.yuketang.cn").rstrip("/")
     # Background/non-interactive sync MUST always stay headless so it never pops up surprise Edge windows
@@ -1233,6 +1362,7 @@ def collect_yuketang(
                 storage=storage,
                 log_cb=log_cb,
                 wait_login=False,
+                selected_course_ids=selected_course_ids,
             )
         if not batch.auth_expired or not interactive_fallback:
             return batch
@@ -1247,4 +1377,5 @@ def collect_yuketang(
             storage=storage,
             log_cb=log_cb,
             wait_login=interactive_fallback,
+            selected_course_ids=selected_course_ids,
         )

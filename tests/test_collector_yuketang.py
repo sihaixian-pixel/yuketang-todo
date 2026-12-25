@@ -33,11 +33,13 @@ def test_parse_courses_and_activity_classification():
     assert courses[0].classroom_id == "101"
     assert courses[0].course_name == "有机化学"
     assert courses[0].teacher_name == "王老师"
+    assert courses[0].tracked is False
 
     all_courses = parse_yuketang_courses(
-        payload, "https://changjiang.yuketang.cn", include_archived=True
+        payload, "https://changjiang.yuketang.cn", include_archived=True, default_tracked=True
     )
     assert len(all_courses) == 2
+    assert all(c.tracked for c in all_courses)
 
     assert classify_activity(9, "课前通知", {}) is None
     assert classify_activity(15, "放假通知", {}) is None

@@ -301,3 +301,114 @@ def test_task_auto_deadline_extraction_and_version_ack_and_update_check(tmp_path
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_fetch_courses_defaults_untracked_and_selective_sync_only_scans_chosen_courses(tmp_path):
+    st = AppStorage(tmp_path)
+    fetch_round = {"n": 0}
+    scanned_calls: list[set[str] | None] = []
+
+    def fake_fetch(storage, config, state, log_cb, interactive_fallback=True, force_visible=False):
+        fetch_round["n"] += 1
+        courses = [
+            CourseMeta(classroom_id="c1", course_name="有机化学", teacher_name="张老师", tracked=False),
+            CourseMeta(classroom_id="c2", course_name="大学物理", teacher_name="李老师", tracked=False),
+            CourseMeta(classroom_id="c3", course_name="毛概", teacher_name="王老师", tracked=False),
+        ]
+        if fetch_round["n"] >= 2:
+            courses.append(
+                CourseMeta(classroom_id="c4", course_name="新开选修课", teacher_name="赵老师", tracked=False)
+            )
+        return CollectedSyncBatch(
+            ok=True,
+            message=f"已获取 {len(courses)} 门课程，请勾选需要同步的科目。",
+            courses=courses,
+            scanned_course_ids=set(),
+            tasks=[],
+        )
+
+    def fake_sync(
+        storage,
+        config,
+        state,
+        log_cb,
+        interactive_fallback=True,
+        force_visible=False,
+        selected_course_ids=None,
+    ):
+        scanned_calls.append(set(selected_course_ids) if selected_course_ids is not None else None)
+        chosen = selected_course_ids or set()
+        tasks = [
+            TaskItem(
+                id=f"ykt:{cid}",
+                source="yuketang",
+                course_id=cid,
+                course_name=state.courses[cid].course_name if cid in state.courses else cid,
+                raw_id=f"r_{cid}",
+                title=f"{cid}作业",
+                category="作业",
+                platform_done=False,
+            )
+            for cid in sorted(chosen)
+        ]
+        return CollectedSyncBatch(
+            ok=True,
+            message="同步完成",
+            courses=[],
+            scanned_course_ids=set(chosen),
+            tasks=tasks,
+        )
+
+    srv = create_server(
+        st,
+        host="127.0.0.1",
+        port=0,
+        sync_fn=fake_sync,
+        fetch_courses_fn=fake_fetch,
+        enable_scheduler=False,
+    )
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Fetch course directory -> all courses default to tracked=False
+        code, _ = _req(f"{base}/api/courses/fetch", "POST", {})
+        assert code == 200
+        sp = _wait_idle(base)
+        assert len(sp["courses"]) == 3
+        assert all(c["tracked"] is False for c in sp["courses"])
+        assert sp["meta"].get("last_sync_at", "") == ""
+
+        # 2. Empty course_ids is rejected with 400
+        try:
+            _req(f"{base}/api/sync", "POST", {"course_ids": []})
+            raise AssertionError("Expected HTTP 400 for empty course_ids")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+
+        # 3. Sync ONLY c2 with update_tracked=True
+        code, _ = _req(f"{base}/api/sync", "POST", {"course_ids": ["c2"], "update_tracked": True})
+        assert code == 200
+        sp = _wait_idle(base)
+        assert scanned_calls == [{"c2"}]
+        tracked_map = {c["classroom_id"]: c["tracked"] for c in sp["courses"]}
+        assert tracked_map == {"c1": False, "c2": True, "c3": False}
+        assert [t["id"] for t in sp["tasks"]] == ["ykt:c2"]
+
+        # 4. Temporary refresh of c1 with update_tracked=False preserves c2 tracking
+        code, _ = _req(f"{base}/api/sync", "POST", {"course_ids": ["c1"], "update_tracked": False})
+        assert code == 200
+        sp = _wait_idle(base)
+        assert scanned_calls == [{"c2"}, {"c1"}]
+        tracked_map = {c["classroom_id"]: c["tracked"] for c in sp["courses"]}
+        assert tracked_map == {"c1": True, "c2": True, "c3": False}
+
+        # 5. Refreshing course directory preserves existing tracked and defaults brand-new c4 to False
+        code, _ = _req(f"{base}/api/courses/fetch", "POST", {})
+        assert code == 200
+        sp = _wait_idle(base)
+        tracked_map = {c["classroom_id"]: c["tracked"] for c in sp["courses"]}
+        assert tracked_map == {"c1": True, "c2": True, "c3": False, "c4": False}
+    finally:
+        srv.shutdown()
+        srv.server_close()

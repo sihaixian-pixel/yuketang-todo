@@ -1701,6 +1701,35 @@ a:focus-visible {
   gap: 8px;
 }
 
+.course-pick-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.course-pick-status.is-loading {
+  background: var(--cobalt-soft);
+  border: 1px solid var(--cobalt-border);
+  color: var(--cobalt);
+}
+
+.course-pick-status.is-error {
+  background: var(--crimson-soft);
+  border: 1px solid #fecaca;
+  color: var(--crimson);
+}
+
+.sync-track-option {
+  padding-top: 4px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
 .course-pick-search {
   flex: 1;
   min-width: 180px;

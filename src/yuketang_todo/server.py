@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import mimetypes
 import os
@@ -15,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
 from .browser import open_for_login
-from .collector_yuketang import collect_yuketang
+from .collector_yuketang import collect_yuketang, fetch_yuketang_courses
 from .models import (
     LOCAL_TZ,
     NO_DEADLINE_TEXT,
@@ -34,7 +35,7 @@ from .models import (
     sort_tasks,
 )
 from .storage import ALLOWED_CONFIG_KEYS, AppState, AppStorage
-from .sync_engine import CollectedSyncBatch, merge_yuketang_sync
+from .sync_engine import CollectedSyncBatch, merge_yuketang_courses_only, merge_yuketang_sync
 from .updater import (
     CHANGELOG,
     RELEASES_PAGE_URL,
@@ -138,7 +139,9 @@ class AutoSyncScheduler:
         if cfg.get("auto_sync_on_startup"):
             if not self._stop_event.wait(2.0):
                 state = self._storage.load_state()
-                if not state.meta.get("auth_expired"):
+                if not state.meta.get("auth_expired") and any(
+                    c.tracked for c in state.courses.values()
+                ):
                     self._trigger()
 
         while not self._stop_event.is_set():
@@ -155,6 +158,8 @@ class AutoSyncScheduler:
                 continue
             state = self._storage.load_state()
             if state.meta.get("auth_expired"):
+                continue
+            if not any(c.tracked for c in state.courses.values()):
                 continue
             self._trigger()
 
@@ -249,25 +254,47 @@ def build_state_payload(
     }
 
 
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
 def run_sync_once(
     storage: AppStorage,
     log_cb: Callable[[str], None],
     sync_fn: Callable[..., CollectedSyncBatch] = collect_yuketang,
     interactive_fallback: bool = True,
     force_visible: bool = False,
+    selected_course_ids: set[str] | None = None,
 ) -> tuple[CollectedSyncBatch, str]:
     config = storage.load_config()
     existing_state = storage.load_state()
+    kwargs: dict[str, Any] = {
+        "interactive_fallback": interactive_fallback,
+        "force_visible": force_visible,
+    }
+    if selected_course_ids is not None and _accepts_kwarg(sync_fn, "selected_course_ids"):
+        kwargs["selected_course_ids"] = selected_course_ids
     batch = sync_fn(
         storage,
         config,
         existing_state,
         log_cb,
-        interactive_fallback=interactive_fallback,
-        force_visible=force_visible,
+        **kwargs,
     )
     _, report = storage.mutate_state(lambda s: merge_yuketang_sync(s, batch))
-    summary = report.summary_text() if batch.ok else batch.message
+    if not batch.ok:
+        summary = batch.message
+    elif report.courses_scanned == 0 and not batch.tasks and batch.message:
+        summary = batch.message
+    else:
+        summary = report.summary_text()
     return batch, summary
 
 
@@ -304,6 +331,7 @@ def create_server(
     host: str | None = None,
     port: int | None = None,
     sync_fn: Callable[..., CollectedSyncBatch] | None = None,
+    fetch_courses_fn: Callable[..., CollectedSyncBatch] | None = None,
     login_fn: Callable[..., tuple[bool, str]] | None = None,
     update_check_fn: Callable[[str], dict[str, Any]] | None = None,
     enable_scheduler: bool = True,
@@ -314,10 +342,15 @@ def create_server(
     sync_job = SyncJobState()
     update_cache = UpdateCache(__version__)
     effective_sync = sync_fn or collect_yuketang
+    effective_fetch_courses = fetch_courses_fn or fetch_yuketang_courses
     effective_login = login_fn or open_for_login
     effective_update_check = update_check_fn or check_latest_release
 
-    def _start_sync_thread(background: bool = False, force_visible: bool = False) -> bool:
+    def _start_sync_thread(
+        background: bool = False,
+        force_visible: bool = False,
+        selected_course_ids: set[str] | None = None,
+    ) -> bool:
         action = "sync:background" if background else "sync:manual"
         if not sync_job.try_start(action):
             return False
@@ -325,13 +358,21 @@ def create_server(
         def _worker() -> None:
             err = ""
             try:
-                sync_job.log("开始同步长江雨课堂..." if not background else "后台定时同步长江雨课堂...")
+                if background:
+                    sync_job.log("后台定时同步长江雨课堂...")
+                elif selected_course_ids is not None:
+                    sync_job.log(
+                        f"开始同步所选的 {len(selected_course_ids)} 门长江雨课堂科目..."
+                    )
+                else:
+                    sync_job.log("开始同步长江雨课堂...")
                 batch, summary = run_sync_once(
                     storage,
                     log_cb=sync_job.log,
                     sync_fn=effective_sync,
                     interactive_fallback=not background,
                     force_visible=force_visible and not background,
+                    selected_course_ids=selected_course_ids,
                 )
                 sync_job.log(summary)
                 if not batch.ok:
@@ -540,12 +581,76 @@ def create_server(
                 self._send_json({"ok": True, "started": True})
                 return
 
+            if path == "/api/courses/fetch":
+                force_visible = bool(body.get("visible", False))
+                if not sync_job.try_start("fetch:courses"):
+                    self._send_json({"error": "当前已有同步或登录任务正在运行，请稍候。"}, status=409)
+                    return
+
+                def _fetch_courses_worker() -> None:
+                    err = ""
+                    try:
+                        sync_job.log("正在拉取长江雨课堂课程列表（仅获取名录，不扫描作业）...")
+                        cfg_now = storage.load_config()
+                        existing_now = storage.load_state()
+                        batch = effective_fetch_courses(
+                            storage,
+                            cfg_now,
+                            existing_now,
+                            sync_job.log,
+                            interactive_fallback=True,
+                            force_visible=force_visible,
+                        )
+                        storage.mutate_state(
+                            lambda s: merge_yuketang_courses_only(s, batch),
+                            regenerate_todo_md=False,
+                        )
+                        if not batch.ok:
+                            err = batch.message
+                            sync_job.log(batch.message)
+                    except Exception as exc:
+                        err = str(exc)
+                        sync_job.log(f"获取课程列表失败：{exc}")
+                    finally:
+                        sync_job.finish(error=err)
+
+                threading.Thread(target=_fetch_courses_worker, daemon=True).start()
+                self._send_json({"ok": True, "started": True})
+                return
+
             if path == "/api/sync":
                 background = bool(body.get("background", False))
                 force_visible = bool(body.get("visible", False))
-                if not _start_sync_thread(background=background, force_visible=force_visible):
+                selected_ids: set[str] | None = None
+                update_tracked = bool(body.get("update_tracked", True))
+                if "course_ids" in body and body["course_ids"] is not None:
+                    raw_cids = body["course_ids"]
+                    if not isinstance(raw_cids, list):
+                        self._send_json({"error": "course_ids 必须为数组"}, status=400)
+                        return
+                    selected_ids = {str(x).strip() for x in raw_cids if str(x).strip()}
+                    if not selected_ids:
+                        self._send_json({"error": "请至少选择一门要同步的科目"}, status=400)
+                        return
+
+                if not _start_sync_thread(
+                    background=background,
+                    force_visible=force_visible,
+                    selected_course_ids=selected_ids,
+                ):
                     self._send_json({"error": "当前已有同步或登录任务正在运行，请稍候。"}, status=409)
                     return
+
+                if selected_ids is not None:
+                    def _apply_sync_selection(state: AppState) -> None:
+                        for c in state.courses.values():
+                            if update_tracked:
+                                c.tracked = c.classroom_id in selected_ids
+                            elif c.classroom_id in selected_ids:
+                                c.tracked = True
+
+                    storage.mutate_state(_apply_sync_selection)
+
                 self._send_json({"ok": True, "started": True})
                 return
 

@@ -119,6 +119,18 @@ def _find_matching_task(
     return None
 
 
+def merge_yuketang_courses_only(state: AppState, batch: CollectedSyncBatch) -> int:
+    """Merge freshly fetched course directory without scanning or altering task states."""
+    if not batch.ok:
+        if batch.auth_expired:
+            state.meta["auth_expired"] = True
+        return 0
+    state.meta["auth_expired"] = False
+    _merge_courses(state, batch)
+    state.meta["courses_fetched_at"] = batch.synced_at
+    return len(batch.courses)
+
+
 def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeReport:
     report = MergeReport(courses_scanned=len(batch.scanned_course_ids))
 
@@ -257,7 +269,11 @@ def merge_yuketang_sync(state: AppState, batch: CollectedSyncBatch) -> MergeRepo
 
     state.meta["last_sync_ok"] = True
     state.meta["last_sync_at"] = batch.synced_at
-    state.meta["last_sync_message"] = report.summary_text()
+    state.meta["last_sync_message"] = (
+        batch.message
+        if (report.courses_scanned == 0 and not batch.tasks and batch.message)
+        else report.summary_text()
+    )
     state.meta["warnings"] = list(batch.warnings)
     if batch.debug_file:
         state.meta["debug_file"] = batch.debug_file

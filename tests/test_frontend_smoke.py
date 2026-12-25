@@ -8,6 +8,7 @@ from yuketang_todo import __version__
 from yuketang_todo.models import CourseMeta, TaskItem
 from yuketang_todo.server import create_server
 from yuketang_todo.storage import AppState, AppStorage
+from yuketang_todo.sync_engine import CollectedSyncBatch
 
 
 def _launch_browser(p):
@@ -304,6 +305,101 @@ def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_bann
         assert t_with_dl.deadline_ts is not None and t_with_dl.deadline_text.endswith("17:00")
         t_cleared = next(t for t in reloaded.tasks if t.title == "明天上午10点去图书馆")
         assert t_cleared.deadline_ts is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_frontend_one_click_sync_fetches_courses_unselected_and_syncs_only_checked(tmp_path):
+    st = AppStorage(tmp_path)
+    st.save_state(AppState(meta={"last_seen_version": __version__}))
+    synced_sets: list[set[str]] = []
+
+    def fake_fetch(storage, config, state, log_cb, interactive_fallback=True, force_visible=False):
+        return CollectedSyncBatch(
+            ok=True,
+            message="已获取 3 门课程，请勾选需要同步的科目。",
+            courses=[
+                CourseMeta(classroom_id="c1", course_name="有机化学", teacher_name="张老师", tracked=False),
+                CourseMeta(classroom_id="c2", course_name="大学物理", teacher_name="李老师", tracked=False),
+                CourseMeta(classroom_id="c3", course_name="形势与政策", teacher_name="王老师", tracked=False),
+            ],
+            scanned_course_ids=set(),
+            tasks=[],
+        )
+
+    def fake_sync(
+        storage,
+        config,
+        state,
+        log_cb,
+        interactive_fallback=True,
+        force_visible=False,
+        selected_course_ids=None,
+    ):
+        chosen = set(selected_course_ids or set())
+        synced_sets.append(chosen)
+        tasks = [
+            TaskItem(
+                id=f"ykt:{cid}",
+                source="yuketang",
+                course_id=cid,
+                course_name=state.courses[cid].course_name,
+                raw_id=f"r_{cid}",
+                title=f"{state.courses[cid].course_name}随堂作业",
+                category="作业",
+                platform_done=False,
+            )
+            for cid in sorted(chosen)
+        ]
+        return CollectedSyncBatch(
+            ok=True,
+            message="同步完成",
+            courses=[],
+            scanned_course_ids=chosen,
+            tasks=tasks,
+        )
+
+    srv = create_server(
+        st,
+        host="127.0.0.1",
+        port=0,
+        sync_fn=fake_sync,
+        fetch_courses_fn=fake_fetch,
+        enable_scheduler=False,
+    )
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 840})
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+
+            # Click "一键同步" when local course list is empty -> opens modal & fetches course list ONLY (no sync yet)
+            page.click("#btn-sync")
+            page.wait_for_selector("#courses-modal.open")
+            page.wait_for_selector('.course-pick-row[data-cid="c2"]')
+            assert synced_sets == []
+            assert page.locator("#courses-modal-title").inner_text() == "选择要同步的科目"
+
+            # All fetched courses must default to UNCHECKED, and confirm button disabled
+            assert page.locator('.course-pick-row input[type="checkbox"]:checked').count() == 0
+            assert page.locator("#course-pick-summary").inner_text() == "已选 0 / 3 门科目"
+            assert page.locator("#btn-confirm-sync").is_disabled() is True
+
+            # Check ONLY 大学物理 (c2), confirm sync
+            page.locator('.course-pick-row[data-cid="c2"] input[type="checkbox"]').check()
+            assert page.locator("#btn-confirm-sync").is_disabled() is False
+            assert "1 门" in page.locator("#btn-confirm-sync").inner_text()
+            page.click("#btn-confirm-sync")
+            page.wait_for_selector("#courses-modal.open", state="hidden")
+            page.wait_for_selector('.task-card[data-id="ykt:c2"]')
+
+            assert synced_sets == [{"c2"}]
+            assert page.locator('.task-card[data-id="ykt:c1"]').count() == 0
+            assert page.locator('.task-card[data-id="ykt:c3"]').count() == 0
+            browser.close()
     finally:
         srv.shutdown()
         srv.server_close()

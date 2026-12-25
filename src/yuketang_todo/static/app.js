@@ -19,6 +19,9 @@
   let editDeadlineDirty = false;
   let coursePickSelection = new Set();
   let coursePickQuery = "";
+  let courseModalMode = "manage"; // "manage" | "sync"
+  let syncForceVisible = false;
+  let courseFetchError = "";
   let initialVersionCheckHandled = false;
   let loadedAppVersion = "";
   let startupUpdatePolled = false;
@@ -567,11 +570,17 @@
     const syncBtn = $("btn-sync");
     syncBtn.disabled = busy;
     syncBtn.classList.toggle("is-busy", busy);
+    const syncText =
+      busy && sync_job.action === "fetch:courses"
+        ? "获取课程中..."
+        : busy
+          ? "同步中..."
+          : "一键同步";
     const syncLabel = syncBtn.querySelector(".btn-label");
     if (syncLabel) {
-      syncLabel.textContent = busy ? "同步中..." : "一键同步";
+      syncLabel.textContent = syncText;
     } else {
-      syncBtn.textContent = busy ? "同步中..." : "一键同步";
+      syncBtn.textContent = syncText;
     }
 
     $("auth-banner").classList.toggle("hidden", !meta.auth_expired);
@@ -941,9 +950,11 @@
         ? `正在执行：${
             job.action === "login:yuketang"
               ? "雨课堂扫码登录"
-              : job.action === "update:apply"
-                ? "下载并更新程序"
-                : "同步长江雨课堂"
+              : job.action === "fetch:courses"
+                ? "获取雨课堂课程列表"
+                : job.action === "update:apply"
+                  ? "下载并更新程序"
+                  : "同步长江雨课堂"
           }`
         : "同步日志";
     const out = $("log-output");
@@ -963,11 +974,15 @@
     renderCourseSidebar();
     renderTaskGroups();
     renderLogs();
+    if ($("courses-modal")?.classList.contains("open")) {
+      renderCoursesModalStatus();
+    }
   }
 
   async function refreshState() {
     try {
       const prevRunning = appState?.sync_job?.status === "running";
+      const prevAction = appState?.sync_job?.action || "";
       const nextState = await api("/api/state");
       if (loadedAppVersion && nextState.app_version && loadedAppVersion !== nextState.app_version) {
         window.location.reload();
@@ -1017,11 +1032,27 @@
         clearInterval(pollTimer);
         pollTimer = null;
         if (prevRunning) {
-          if (appState.sync_job.last_error) {
+          const finishedAction = appState.sync_job.action || prevAction;
+          if (finishedAction === "fetch:courses") {
+            const validIds = new Set(appState.courses.map((c) => c.classroom_id));
+            coursePickSelection = new Set(
+              [...coursePickSelection].filter((cid) => validIds.has(cid))
+            );
+            if (appState.sync_job.last_error) {
+              courseFetchError = appState.sync_job.last_error;
+              showToast(appState.sync_job.last_error);
+            } else {
+              courseFetchError = "";
+              showToast(`已获取 ${appState.courses.length} 门课程，请勾选需要同步的科目`);
+            }
+            if ($("courses-modal")?.classList.contains("open")) {
+              renderCoursesModalList();
+            }
+          } else if (appState.sync_job.last_error) {
             showToast(appState.sync_job.last_error);
-          } else if (appState.sync_job.action === "login:yuketang") {
+          } else if (finishedAction === "login:yuketang") {
             showToast("长江雨课堂登录成功，会话已保存");
-          } else if (appState.sync_job.action === "update:apply") {
+          } else if (finishedAction === "update:apply") {
             showToast("新版下载完成，正在自动替换并重启...");
           } else {
             showToast(appState.meta.last_sync_message || "同步已完成");
@@ -1109,19 +1140,78 @@
     openModal("edit-modal");
   }
 
+  function isFetchingCoursesNow() {
+    return (
+      appState?.sync_job?.status === "running" &&
+      appState?.sync_job?.action === "fetch:courses"
+    );
+  }
+
+  function renderCoursesModalStatus() {
+    const statusBox = $("course-pick-status");
+    const refreshBtn = $("btn-refresh-courses");
+    const busy = appState?.sync_job?.status === "running";
+    const fetching = isFetchingCoursesNow();
+
+    if (refreshBtn) {
+      refreshBtn.disabled = busy;
+      refreshBtn.textContent = fetching ? "获取课程中..." : "刷新课程列表";
+    }
+
+    if (statusBox) {
+      statusBox.textContent = "";
+      if (fetching) {
+        statusBox.className = "course-pick-status is-loading";
+        statusBox.appendChild(
+          el("span", {
+            text: "正在从长江雨课堂获取课程列表（仅拉取课程名录，不扫描作业）... 若弹出 Edge 窗口请微信扫码登录。",
+          })
+        );
+      } else if (courseFetchError) {
+        statusBox.className = "course-pick-status is-error";
+        statusBox.appendChild(el("span", { text: courseFetchError }));
+        statusBox.appendChild(
+          el("button", {
+            type: "button",
+            className: "btn btn-sm btn-secondary",
+            text: "去登录雨课堂",
+            onClick: () => {
+              closeModal("courses-modal");
+              triggerLogin();
+            },
+          })
+        );
+      } else {
+        statusBox.className = "course-pick-status hidden";
+      }
+    }
+    updateCoursePickSummary();
+  }
+
   function updateCoursePickSummary() {
     const total = appState ? appState.courses.length : 0;
     const picked = appState
       ? appState.courses.filter((c) => coursePickSelection.has(c.classroom_id)).length
       : 0;
     $("course-pick-summary").textContent = `已选 ${picked} / ${total} 门科目`;
+    const confirmBtn = $("btn-confirm-sync");
+    if (confirmBtn) {
+      const busy = appState?.sync_job?.status === "running";
+      confirmBtn.disabled = busy || picked === 0;
+      confirmBtn.textContent =
+        picked > 0 ? `开始同步所选科目 (${picked} 门)` : "开始同步所选科目";
+    }
   }
 
   function renderCoursesModalList() {
+    renderCoursesModalStatus();
     const list = $("course-mgr-list");
     list.textContent = "";
     if (!appState.courses.length) {
-      list.appendChild(el("div", { className: "muted-text", text: "还没有同步到任何科目，请先点击「一键同步」。" }));
+      const emptyText = isFetchingCoursesNow()
+        ? "正在读取雨课堂课程名录，请稍候..."
+        : "还没有获取到雨课堂课程列表，请点击上方「刷新课程列表」获取（仅拉取名录，不会自动同步作业）。";
+      list.appendChild(el("div", { className: "muted-text", text: emptyText }));
       updateCoursePickSummary();
       return;
     }
@@ -1137,10 +1227,17 @@
     }
     for (const c of visibleCourses) {
       const checked = coursePickSelection.has(c.classroom_id);
+      const neverSynced = !c.last_synced_at && c.hw_total === 0 && c.video_total === 0;
       const sub = [
         c.teacher_name ? `教师：${c.teacher_name}` : "",
-        `作业 ${c.hw_done}/${c.hw_total}`,
-        c.pending_count > 0 ? `未完成 ${c.pending_count}` : "无未完成",
+        neverSynced
+          ? "尚未同步"
+          : `作业 ${c.hw_done}/${c.hw_total}`,
+        neverSynced
+          ? ""
+          : c.pending_count > 0
+            ? `未完成 ${c.pending_count}`
+            : "无未完成",
         c.video_total > 0 ? `视频 ${c.video_done}/${c.video_total}` : "",
       ]
         .filter(Boolean)
@@ -1175,14 +1272,33 @@
     updateCoursePickSummary();
   }
 
-  function openCoursesModal() {
+  function openCoursesModal(mode = "manage", options = {}) {
+    if (!appState) return;
+    courseModalMode = mode === "sync" ? "sync" : "manage";
+    syncForceVisible = Boolean(options.visible);
+    courseFetchError = "";
     coursePickSelection = new Set(
       appState.courses.filter((c) => c.tracked).map((c) => c.classroom_id)
     );
     coursePickQuery = "";
     $("course-pick-search").value = "";
+
+    const isSync = courseModalMode === "sync";
+    $("courses-modal-title").textContent = isSync ? "选择要同步的科目" : "选择需要统计的科目";
+    $("courses-modal-desc").textContent = isSync
+      ? "勾选本次需要从雨课堂同步作业和进度的科目（新课程默认全不选）；未勾选的科目不会扫描，也不会拖慢同步。"
+      : "勾选需要纳入待办清单、顶部统计、完成率与自动同步的科目；取消勾选的科目会暂时隐藏且不再拖慢同步，随时可重新勾回。";
+    $("btn-save-courses").classList.toggle("hidden", isSync);
+    $("btn-confirm-sync").classList.toggle("hidden", !isSync);
+    $("sync-update-tracked-wrap").classList.toggle("hidden", !isSync);
+    $("sync-update-tracked").checked = true;
+
     renderCoursesModalList();
     openModal("courses-modal");
+
+    if (isSync && appState.courses.length === 0 && appState.sync_job.status !== "running") {
+      triggerFetchCourses(syncForceVisible);
+    }
   }
 
   function renderIgnoredList() {
@@ -1239,10 +1355,46 @@
     }
   }
 
-  async function triggerSync(visible = false) {
+  async function triggerFetchCourses(visible = false) {
+    try {
+      courseFetchError = "";
+      await api("/api/courses/fetch", { method: "POST", body: { visible } });
+      await refreshState();
+      if (
+        appState?.sync_job?.status === "idle" &&
+        appState?.sync_job?.action === "fetch:courses"
+      ) {
+        if (appState.sync_job.last_error) {
+          courseFetchError = appState.sync_job.last_error;
+        } else {
+          const validIds = new Set(appState.courses.map((c) => c.classroom_id));
+          coursePickSelection = new Set(
+            [...coursePickSelection].filter((cid) => validIds.has(cid))
+          );
+          showToast(`已获取 ${appState.courses.length} 门课程，请勾选需要同步的科目`);
+        }
+      }
+      if ($("courses-modal")?.classList.contains("open")) {
+        renderCoursesModalList();
+      }
+    } catch (err) {
+      courseFetchError = err.message;
+      if ($("courses-modal")?.classList.contains("open")) {
+        renderCoursesModalStatus();
+      }
+      showToast(err.message);
+    }
+  }
+
+  async function triggerSync(visible = false, courseIds = null, updateTracked = true) {
     try {
       userOpenedLogs = true;
-      await api("/api/sync", { method: "POST", body: { visible } });
+      const body = { visible };
+      if (Array.isArray(courseIds)) {
+        body.course_ids = courseIds;
+        body.update_tracked = Boolean(updateTracked);
+      }
+      await api("/api/sync", { method: "POST", body });
       await refreshState();
     } catch (err) {
       showToast(err.message);
@@ -1252,8 +1404,8 @@
   function bindEvents() {
     $("btn-login").addEventListener("click", triggerLogin);
     $("btn-banner-relogin").addEventListener("click", triggerLogin);
-    $("btn-sync").addEventListener("click", () => triggerSync(false));
-    $("btn-sync-visible").addEventListener("click", () => triggerSync(true));
+    $("btn-sync").addEventListener("click", () => openCoursesModal("sync", { visible: false }));
+    $("btn-sync-visible").addEventListener("click", () => openCoursesModal("sync", { visible: true }));
     $("btn-logs").addEventListener("click", () => {
       userOpenedLogs = !userOpenedLogs;
       renderLogs();
@@ -1274,8 +1426,9 @@
       renderUpdateBanner();
     });
     $("btn-settings").addEventListener("click", openSettingsModal);
-    $("btn-manage-courses").addEventListener("click", openCoursesModal);
-    $("btn-top-pick-courses").addEventListener("click", openCoursesModal);
+    $("btn-manage-courses").addEventListener("click", () => openCoursesModal("manage"));
+    $("btn-top-pick-courses").addEventListener("click", () => openCoursesModal("manage"));
+    $("btn-refresh-courses").addEventListener("click", () => triggerFetchCourses(syncForceVisible));
 
     $("course-pick-search").addEventListener("input", (e) => {
       coursePickQuery = e.target.value;
@@ -1316,6 +1469,16 @@
       } catch (err) {
         showToast(err.message);
       }
+    });
+    $("btn-confirm-sync").addEventListener("click", async () => {
+      const selectedIds = Array.from(coursePickSelection);
+      if (selectedIds.length === 0) {
+        showToast("请至少勾选一门要同步的科目");
+        return;
+      }
+      const updateTracked = $("sync-update-tracked").checked;
+      closeModal("courses-modal");
+      await triggerSync(syncForceVisible, selectedIds, updateTracked);
     });
 
     $("btn-shutdown").addEventListener("click", async () => {

@@ -187,7 +187,16 @@ def test_i1_background_sync_forces_headless_when_config_headless_sync_is_false(t
         seen_headless.append(headless)
         yield None
 
-    def fake_scan(context, base_url, config, existing_state, storage, log_cb, wait_login):
+    def fake_scan(
+        context,
+        base_url,
+        config,
+        existing_state,
+        storage,
+        log_cb,
+        wait_login,
+        selected_course_ids=None,
+    ):
         return CollectedSyncBatch(ok=False, message="expired", auth_expired=True)
 
     monkeypatch.setattr(cy, "open_persistent_context", fake_ctx)
