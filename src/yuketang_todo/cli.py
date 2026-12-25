@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -17,6 +18,7 @@ from .browser import open_for_login
 from .models import compute_urgency, sort_tasks
 from .server import create_server, run_sync_once
 from .storage import AppStorage
+from .updater import is_frozen_onefile
 
 
 def _find_chromium_browser_exe() -> str | None:
@@ -134,9 +136,65 @@ def _handle_existing_server(existing_url: str, target_version: str = __version__
     return "stale_busy"
 
 
+def _default_user_data_root() -> Path:
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data).resolve() / "YuketangTodo"
+    return (Path.home() / ".yuketang-todo").resolve()
+
+
+def _migrate_legacy_sidecar_data(exe_dir: Path, target_root: Path) -> None:
+    """Copy legacy data/ & config.json beside a single-file exe into LocalAppData once."""
+    try:
+        if exe_dir.resolve() == target_root.resolve():
+            return
+    except OSError:
+        return
+
+    legacy_data = exe_dir / "data"
+    legacy_cfg = exe_dir / "config.json"
+    target_data = target_root / "data"
+    target_state = target_data / "state.json"
+
+    has_legacy_data = (
+        (legacy_data / "state.json").exists()
+        or (legacy_data / "browser_profile").exists()
+    )
+    if has_legacy_data and not target_state.exists():
+        try:
+            target_data.mkdir(parents=True, exist_ok=True)
+            for fname in ("state.json", "todo.md"):
+                src_f = legacy_data / fname
+                dst_f = target_data / fname
+                if src_f.is_file() and not dst_f.exists():
+                    shutil.copy2(src_f, dst_f)
+            legacy_profile = legacy_data / "browser_profile"
+            target_profile = target_data / "browser_profile"
+            if legacy_profile.is_dir() and not target_profile.exists():
+                shutil.copytree(legacy_profile, target_profile, dirs_exist_ok=True)
+        except OSError:
+            pass
+
+    if legacy_cfg.is_file() and not (target_root / "config.json").exists():
+        try:
+            target_root.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(legacy_cfg, target_root / "config.json")
+        except OSError:
+            pass
+
+
 def _resolve_root_dir() -> Path:
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe_dir = Path(sys.executable).resolve().parent
+        # Single-file .exe stores data under %LOCALAPPDATA%\YuketangTodo so dropping it
+        # on Desktop / Downloads never litters a `data` folder beside the executable.
+        # Portable folder builds (with _internal/) or explicit `.portable` marker stay sidecar.
+        if is_frozen_onefile() and not (exe_dir / ".portable").exists():
+            target_root = _default_user_data_root()
+            _migrate_legacy_sidecar_data(exe_dir, target_root)
+            return target_root
+        return exe_dir
     cwd = Path.cwd().resolve()
     if (cwd / "pyproject.toml").exists() and (cwd / "src" / "yuketang_todo").exists():
         return cwd
@@ -221,6 +279,11 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--host", default=None, help="绑定地址，默认 127.0.0.1")
     p_serve.add_argument("--port", type=int, default=None, help="监听端口，默认 8770")
     p_serve.add_argument("--no-browser", action="store_true", help="启动时不自动打开窗口")
+    p_serve.add_argument(
+        "--after-update",
+        action="store_true",
+        help="自动更新重启后的内部标记：若原窗口已自动刷新接管，则不重复弹出新窗口",
+    )
 
     p_sync = sub.add_parser("sync", help="在终端同步一次长江雨课堂")
     p_sync.add_argument("--visible", action="store_true", help="强制使用可见 Edge 窗口同步")
@@ -271,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
         host = getattr(args, "host", None)
         port = getattr(args, "port", None)
         no_browser = bool(getattr(args, "no_browser", False))
+        after_update = bool(getattr(args, "after_update", False))
         cfg = storage.load_config()
         bind_host = host if host is not None else str(cfg.get("server_host") or "127.0.0.1")
         bind_port = port if port is not None else int(cfg.get("server_port") or 8770)
@@ -300,7 +364,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"长江雨课堂学习待办已启动：{url}")
         print("按 Ctrl+C 可停止本地服务。")
         if not no_browser:
-            threading.Timer(0.5, lambda: _open_browser_url(url)).start()
+            if after_update:
+                def _open_if_no_client() -> None:
+                    evt = getattr(server, "client_connected_event", None)
+                    if evt is not None and evt.is_set():
+                        return
+                    _open_browser_url(url)
+
+                threading.Timer(2.5, _open_if_no_client).start()
+            else:
+                threading.Timer(0.5, lambda: _open_browser_url(url)).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:

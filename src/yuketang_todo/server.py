@@ -184,6 +184,10 @@ class UpdateCache:
             "zip_url": "",
             "zip_size": 0,
             "error": "",
+            "updating": False,
+            "progress_pct": 0,
+            "progress_text": "",
+            "update_error": "",
             "restarting": False,
         }
 
@@ -192,8 +196,30 @@ class UpdateCache:
             self._info.update(info)
             return dict(self._info)
 
+    def start_updating(self) -> None:
+        with self._lock:
+            self._info["updating"] = True
+            self._info["progress_pct"] = 0
+            self._info["progress_text"] = "正在准备下载新版本..."
+            self._info["update_error"] = ""
+            self._info["restarting"] = False
+
+    def set_progress(self, pct: int, text: str) -> None:
+        with self._lock:
+            self._info["progress_pct"] = max(0, min(100, int(pct)))
+            self._info["progress_text"] = str(text or "")
+
+    def mark_update_failed(self, err: str) -> None:
+        with self._lock:
+            self._info["updating"] = False
+            self._info["restarting"] = False
+            self._info["update_error"] = str(err or "")
+
     def mark_restarting(self) -> None:
         with self._lock:
+            self._info["updating"] = True
+            self._info["progress_pct"] = 100
+            self._info["progress_text"] = "下载完成，正在自动替换并重启，请稍候..."
             self._info["restarting"] = True
 
     def snapshot(self) -> dict[str, Any]:
@@ -308,6 +334,7 @@ class YuketangHTTPServer(ThreadingHTTPServer):
         scheduler: AutoSyncScheduler,
     ) -> None:
         self.scheduler = scheduler
+        self.client_connected_event = threading.Event()
         super().__init__(server_address, handler_cls)
 
     def server_bind(self) -> None:
@@ -475,6 +502,8 @@ def create_server(
                 return
 
             if path == "/api/state":
+                if hasattr(self.server, "client_connected_event"):
+                    self.server.client_connected_event.set()
                 self._send_json(build_state_payload(storage, sync_job, update_cache=update_cache))
                 return
 
@@ -863,6 +892,7 @@ def create_server(
                     return
 
                 srv_ref = self.server
+                update_cache.start_updating()
 
                 def _update_worker() -> None:
                     err = ""
@@ -870,18 +900,21 @@ def create_server(
                         def _schedule_shutdown() -> None:
                             update_cache.mark_restarting()
                             scheduler.stop()
-                            threading.Timer(0.8, srv_ref.shutdown).start()
+                            threading.Timer(0.6, srv_ref.shutdown).start()
 
                         ok, msg = download_and_schedule_self_update(
                             exe_url,
                             log_cb=sync_job.log,
+                            progress_cb=update_cache.set_progress,
                             on_ready_to_exit=_schedule_shutdown,
                         )
                         if not ok:
                             err = msg
+                            update_cache.mark_update_failed(msg)
                             sync_job.log(msg)
                     except Exception as exc:
                         err = str(exc)
+                        update_cache.mark_update_failed(err)
                         sync_job.log(f"自动更新异常：{exc}")
                     finally:
                         sync_job.finish(error=err)

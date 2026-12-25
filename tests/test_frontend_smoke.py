@@ -242,6 +242,10 @@ def test_frontend_help_modal_first_open_upgrade_and_natural_date_and_update_bann
             page.reload(wait_until="networkidle")
             page.wait_for_timeout(200)
             assert page.locator("#help-modal.open").count() == 0
+            # Since v0.3.0 update is cached, startup auto-pops the update modal -> dismiss it to continue
+            page.wait_for_selector("#update-modal.open")
+            page.click("#btn-update-modal-later")
+            page.wait_for_selector("#update-modal.open", state="hidden")
 
             # 2. Natural-language deadline preview in quick-add bar
             page.fill("#quick-title", "明天下午5点交有机化学实验报告")
@@ -399,6 +403,68 @@ def test_frontend_one_click_sync_fetches_courses_unselected_and_syncs_only_check
             assert synced_sets == [{"c2"}]
             assert page.locator('.task-card[data-id="ykt:c1"]').count() == 0
             assert page.locator('.task-card[data-id="ykt:c3"]').count() == 0
+            browser.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_frontend_topbar_check_update_and_startup_auto_update_modal(tmp_path):
+    st = AppStorage(tmp_path)
+    st.save_state(AppState(meta={"last_seen_version": __version__}))
+
+    def fake_update_check(_cur: str) -> dict:
+        return {
+            "ok": True,
+            "checked_at": "2026-12-25T16:30:00+08:00",
+            "current_version": __version__,
+            "latest_version": "0.9.9",
+            "has_update": True,
+            "release_name": "v0.9.9 重大更新",
+            "release_notes": "- 支持启动弹窗提醒\n- 支持无黑框静默更新",
+            "release_url": "https://github.com/sihaixian-pixel/yuketang-todo/releases/tag/v0.9.9",
+            "published_at": "2026-12-25T08:00:00Z",
+            "exe_url": "https://github.com/sihaixian-pixel/yuketang-todo/releases/download/v0.9.9/YuketangTodo-Windows-x64.exe",
+            "exe_size": 52_000_000,
+            "zip_url": "",
+            "zip_size": 0,
+            "error": "",
+        }
+
+    srv = create_server(
+        st,
+        host="127.0.0.1",
+        port=0,
+        update_check_fn=fake_update_check,
+        enable_scheduler=False,
+    )
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 840})
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
+
+            # 1. Topbar has explicit "检查更新" button; clicking finds v0.9.9 and opens dedicated #update-modal
+            assert page.locator("#btn-topbar-update").is_visible()
+            page.click("#btn-topbar-update")
+            page.wait_for_selector("#update-modal.open")
+            assert "v0.9.9" in page.locator("#update-modal-title").inner_text()
+            assert "支持无黑框静默更新" in page.locator("#update-modal-notes").inner_text()
+            assert "btn-has-update" in (page.locator("#btn-topbar-update").get_attribute("class") or "")
+
+            # Dismiss update modal
+            page.click("#btn-update-modal-later")
+            page.wait_for_selector("#update-modal.open", state="hidden")
+
+            # 2. Reload when server update_cache already holds v0.9.9 -> auto-pops #update-modal on startup!
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#update-modal.open")
+            assert "v0.9.9" in page.locator("#update-modal-title").inner_text()
+            # Log drawer (black terminal box) must stay hidden
+            assert page.locator("#log-drawer").is_hidden()
+
             browser.close()
     finally:
         srv.shutdown()

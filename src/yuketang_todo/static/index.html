@@ -6,7 +6,7 @@
   <title>长江雨课堂 · 学习待办看板</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml" />
   <link rel="icon" href="/static/favicon.ico" sizes="any" />
-  <link rel="stylesheet" href="/static/styles.css?v=0.2.2" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.2.3" />
 </head>
 <body>
   <div class="app-shell">
@@ -49,6 +49,14 @@
         <span class="topbar-divider" aria-hidden="true"></span>
 
         <div class="topbar-action-group">
+          <button type="button" class="btn btn-ghost" id="btn-topbar-update" title="检查是否有新版本">
+            <svg class="btn-ico btn-check-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span class="btn-label">检查更新</span>
+          </button>
           <button type="button" class="btn btn-ghost" id="btn-help" title="查看功能与更新日志">
             <svg class="btn-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="10" />
@@ -525,7 +533,7 @@
                   <span class="help-step-num">1</span>
                   <span class="help-step-title">首次登录</span>
                 </div>
-                <p>点击右上角「登录雨课堂」，在弹出的 Edge 窗口中微信扫码。登录态保存于本机 <code>data/browser_profile/</code>，后续无需重复登录。</p>
+                <p>点击右上角「登录雨课堂」，在弹出的 Edge 窗口中微信扫码。单文件版登录态与数据保存在 Windows 应用数据目录（不会弄乱桌面），后续无需重复登录。</p>
               </li>
               <li class="help-step-card">
                 <div class="help-step-head">
@@ -616,7 +624,7 @@
                   </svg>
                   <span>在线更新与定时刷新</span>
                 </h5>
-                <p>启动时自动检测新版（单文件版支持一键下载替换并重启，保留全部数据）；右上角「设置」支持修改本校雨课堂域名、无头静默同步与定时自动刷新。</p>
+                <p>启动时自动检测新版并弹窗提醒，也可随时点右上角「检查更新」；单文件版支持静默下载、自动替换并无缝重启（保留全部数据与登录态）。</p>
               </article>
             </div>
           </section>
@@ -629,7 +637,7 @@
               <h4>隐私与分享提醒</h4>
             </div>
             <ul>
-              <li>所有待办记录、配置和浏览器登录态仅保存在程序同级 <code>data/</code> 文件夹中，本地服务仅监听 <code>127.0.0.1</code>，绝不上传第三方服务器。</li>
+              <li>所有待办记录、配置和浏览器登录态均仅保存在本机（单文件版存放在 Windows <code>%LOCALAPPDATA%\YuketangTodo\</code>，不会在桌面生成文件夹；可在「设置」中查看路径），本地服务仅监听 <code>127.0.0.1</code>，绝不上传第三方服务器。</li>
               <li>本工具严格只读查询，不会自动答题、不会自动提交，也不绕过任何平台验证。</li>
               <li>如需分享给同学，请直接分享 GitHub 下载链接或未运行过的原始安装包，<strong>切勿把自己运行后生成的 <code>data/</code> 目录发给别人</strong>。</li>
             </ul>
@@ -645,7 +653,7 @@
 
       <div class="modal-footer help-modal-footer">
         <div class="help-footer-left">
-          <a class="version-link" id="help-version-link" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">v0.2.2 · GitHub 发布页 ↗</a>
+          <a class="version-link" id="help-version-link" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">v0.2.3 · GitHub 发布页 ↗</a>
           <button type="button" class="btn btn-sm btn-secondary" id="btn-check-update">
             <svg class="btn-ico btn-check-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
@@ -662,9 +670,56 @@
     </div>
   </div>
 
+  <!-- New Version Update Modal -->
+  <div class="modal-backdrop" id="update-modal" aria-hidden="true">
+    <div class="modal-dialog modal-update" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+      <div class="modal-header">
+        <h3 id="update-modal-title">发现新版本</h3>
+        <button type="button" class="btn-icon modal-close" id="btn-update-modal-close" data-close="update-modal" aria-label="关闭">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+        </button>
+      </div>
+      <div class="modal-body update-modal-body">
+        <div class="update-modal-hero">
+          <div class="update-ver-flow">
+            <span class="badge badge-category" id="update-modal-ver-current">v0.2.3</span>
+            <span class="update-ver-arrow" aria-hidden="true">→</span>
+            <span class="badge badge-ykt" id="update-modal-ver-latest">v0.2.4</span>
+          </div>
+          <div class="update-modal-subtitle" id="update-modal-release-name"></div>
+        </div>
+
+        <div class="update-modal-notes-wrap">
+          <div class="update-modal-notes-label">本次更新内容</div>
+          <pre class="update-modal-notes" id="update-modal-notes"></pre>
+        </div>
+
+        <div class="update-progress-box hidden" id="update-modal-progress">
+          <div class="update-progress-head">
+            <span id="update-progress-text">正在准备下载新版本...</span>
+            <strong id="update-progress-pct">0%</strong>
+          </div>
+          <div class="progress-track update-progress-track">
+            <div class="progress-fill" id="update-progress-bar" style="width: 0%"></div>
+          </div>
+          <div class="update-progress-error hidden" id="update-progress-error"></div>
+        </div>
+
+        <p class="muted-text update-modal-safe-tip">更新过程完整保留本机待办数据、已选科目与雨课堂登录态，完成后自动重启并刷新页面。</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="btn-update-modal-later">稍后提醒</button>
+        <div class="modal-footer-right">
+          <a class="btn btn-secondary" id="btn-update-modal-download" href="https://github.com/sihaixian-pixel/yuketang-todo/releases" target="_blank" rel="noopener noreferrer">前往下载新版 ↗</a>
+          <button type="button" class="btn btn-primary hidden" id="btn-update-modal-apply">一键自动更新</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=0.2.2"></script>
+  <script src="/static/app.js?v=0.2.3"></script>
 </body>
 </html>

@@ -25,6 +25,16 @@ _ASSET_HREF_RE = re.compile(
 
 CHANGELOG: list[dict[str, Any]] = [
     {
+        "version": "0.2.3",
+        "date": "2026-12-25",
+        "title": "修复自动更新重启卡死与黑框、顶部新增检查更新、启动弹窗提醒与洁净数据目录",
+        "items": [
+            "单文件绿色版（.exe）数据目录改为存放在 Windows 标准应用目录（%LOCALAPPDATA%\\YuketangTodo），直接放到桌面或下载目录双击运行不再在桌面生成 data 文件夹；首次启动自动无缝迁移旧版同级已有数据与登录态。",
+            "彻底修复一键自动更新时弹黑框及下载完成后卡在「正在重启更新...」不动的问题：改用原生无窗口脚本在清理 PyInstaller 内部环境变量后替换并重启，更新进度直接在更新弹窗内展示，重启完成后自动刷新页面接管。",
+            "顶部工具栏新增「检查更新」按钮（有新版本时带红点提醒）；打开应用检测到有新版本时自动弹出「发现新版本」提醒弹窗，查看更新内容并一键升级更省心。",
+        ],
+    },
+    {
         "version": "0.2.2",
         "date": "2026-12-25",
         "title": "点击一键同步先选科目（默认全不选，仅同步所选课程）",
@@ -341,9 +351,65 @@ def is_frozen_onefile() -> bool:
     return exe_path.suffix.lower() == ".exe" and not (exe_path.parent / "_internal").exists()
 
 
+_PYI_ENV_STRIP_KEYS = {
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONNOUSERSITE",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+    "_TCL_LIBRARY",
+    "_TK_LIBRARY",
+}
+
+
+def build_clean_relaunch_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip PyInstaller onefile internal env vars so a relaunched .exe unpacks cleanly."""
+    src = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if ku.startswith("_PYI_") or ku.startswith("_MEIPASS") or ku in _PYI_ENV_STRIP_KEYS:
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
+def _build_silent_vbs_updater_script() -> str:
+    """Return pure-ASCII VBScript that waits for exit, replaces the exe, and relaunches silently."""
+    return (
+        "On Error Resume Next\r\n"
+        "Set shell = CreateObject(\"WScript.Shell\")\r\n"
+        "Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n"
+        "src = shell.ExpandEnvironmentStrings(\"%YKT_UPD_SRC%\")\r\n"
+        "dst = shell.ExpandEnvironmentStrings(\"%YKT_UPD_DST%\")\r\n"
+        "replaced = False\r\n"
+        "WScript.Sleep 700\r\n"
+        "For i = 1 To 60\r\n"
+        "  If fso.FileExists(src) Then\r\n"
+        "    Err.Clear\r\n"
+        "    fso.CopyFile src, dst, True\r\n"
+        "    If Err.Number = 0 Then\r\n"
+        "      replaced = True\r\n"
+        "      Exit For\r\n"
+        "    End If\r\n"
+        "  End If\r\n"
+        "  WScript.Sleep 350\r\n"
+        "Next\r\n"
+        "If replaced Then\r\n"
+        "  Err.Clear\r\n"
+        "  fso.DeleteFile src, True\r\n"
+        "  WScript.Sleep 250\r\n"
+        "  shell.Run \"\"\"\" & dst & \"\"\" serve --after-update\", 0, False\r\n"
+        "End If\r\n"
+        "Err.Clear\r\n"
+        "fso.DeleteFile WScript.ScriptFullName, True\r\n"
+    )
+
+
 def download_and_schedule_self_update(
     exe_url: str,
     log_cb: Callable[[str], None] | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
     on_ready_to_exit: Callable[[], None] | None = None,
     timeout: float = 30.0,
 ) -> tuple[bool, str]:
@@ -351,14 +417,20 @@ def download_and_schedule_self_update(
         if log_cb:
             log_cb(msg)
 
+    def _progress(pct: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
     if not is_frozen_onefile():
         return False, "当前不是单文件 .exe 版，请前往发布页手动下载新版覆盖。"
     if not validate_release_asset_url(exe_url):
         return False, "更新包下载地址校验未通过，已取消下载。"
 
     exe_path = Path(sys.executable).resolve()
-    tmp_new = exe_path.with_name(f"{exe_path.name}.new")
+    temp_dir = Path(tempfile.gettempdir())
+    tmp_new = temp_dir / f"yuketang_todo_new_{os.getpid()}.exe"
     _log(f"开始从 GitHub 下载新版本：{exe_url}")
+    _progress(0, "正在连接 GitHub 下载新版本...")
 
     opener = urllib.request.build_opener(_SafeGitHubRedirectHandler())
     req = urllib.request.Request(
@@ -369,7 +441,8 @@ def download_and_schedule_self_update(
         with opener.open(req, timeout=timeout) as resp:
             total = int(resp.headers.get("Content-Length") or 0)
             downloaded = 0
-            last_pct = -10
+            last_log_pct = -10
+            last_ui_pct = -2
             with tmp_new.open("wb") as fp:
                 while True:
                     chunk = resp.read(131072)
@@ -378,10 +451,17 @@ def download_and_schedule_self_update(
                     fp.write(chunk)
                     downloaded += len(chunk)
                     if total > 0:
-                        pct = int(downloaded * 100 / total)
-                        if pct >= last_pct + 10 or pct == 100:
-                            last_pct = pct
-                            _log(f"正在下载新版：{pct}%（{downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB）")
+                        pct = min(100, int(downloaded * 100 / total))
+                        msg = f"正在下载新版：{pct}%（{downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB）"
+                        if pct >= last_ui_pct + 2 or pct == 100:
+                            last_ui_pct = pct
+                            _progress(pct, msg)
+                        if pct >= last_log_pct + 10 or pct == 100:
+                            last_log_pct = pct
+                            _log(msg)
+                    else:
+                        mb = downloaded / (1024 * 1024)
+                        _progress(0, f"正在下载新版：已下载 {mb:.1f} MB...")
     except Exception as exc:
         if tmp_new.exists():
             try:
@@ -390,6 +470,7 @@ def download_and_schedule_self_update(
                 pass
         return False, f"下载新版本失败（网络较慢或被拦截时，可点击「前往下载新版」用浏览器下载）：{exc}"
 
+    _progress(100, "下载完成，正在校验安装包...")
     try:
         size = tmp_new.stat().st_size
         with tmp_new.open("rb") as fp:
@@ -400,44 +481,31 @@ def download_and_schedule_self_update(
     except OSError as exc:
         return False, f"校验更新包失败：{exc}"
 
-    cmd_path = Path(tempfile.gettempdir()) / f"yuketang_todo_update_{os.getpid()}.cmd"
-    script = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        "set \"TRIES=0\"\r\n"
-        ":retry\r\n"
-        "ping -n 2 127.0.0.1 >nul\r\n"
-        "move /Y \"%YKT_UPD_SRC%\" \"%YKT_UPD_DST%\" >nul 2>&1\r\n"
-        "if errorlevel 1 (\r\n"
-        "  set /a TRIES+=1\r\n"
-        "  if %TRIES% LSS 25 goto retry\r\n"
-        "  exit /b 1\r\n"
-        ")\r\n"
-        "start \"\" \"%YKT_UPD_DST%\"\r\n"
-        "del \"%~f0\" >nul 2>&1\r\n"
-    )
+    vbs_path = temp_dir / f"yuketang_todo_update_{os.getpid()}.vbs"
+    script = _build_silent_vbs_updater_script()
     try:
-        cmd_path.write_bytes(script.encode("ascii"))
-        env = dict(os.environ)
+        vbs_path.write_bytes(script.encode("ascii"))
+        env = build_clean_relaunch_env()
         env["YKT_UPD_SRC"] = str(tmp_new)
         env["YKT_UPD_DST"] = str(exe_path)
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = (
-                getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
-            )
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+        wscript_exe = (
+            str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wscript.exe")
+            if os.name == "nt"
+            else "wscript.exe"
+        )
         subprocess.Popen(
-            ["cmd.exe", "/c", str(cmd_path)],
+            [wscript_exe, "//B", "//Nologo", str(vbs_path)],
             env=env,
-            cwd=str(exe_path.parent),
+            cwd=str(temp_dir),
             creationflags=creationflags,
             close_fds=True,
         )
     except Exception as exc:
         return False, f"启动更新替换程序失败：{exc}"
 
-    _log("新版下载并校验通过！程序将在 1 秒内自动替换并重启（data/ 数据与登录态完整保留）。")
+    _progress(100, "下载完成，正在自动替换并重启，请稍候...")
+    _log("新版下载并校验通过！程序将在 1 秒内静默替换并重启（数据与登录态完整保留）。")
     if on_ready_to_exit:
         on_ready_to_exit()
     return True, "新版本已就绪，正在自动替换并重启..."

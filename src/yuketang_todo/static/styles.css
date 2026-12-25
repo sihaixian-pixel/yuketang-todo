@@ -1730,6 +1730,113 @@ a:focus-visible {
   color: var(--ink-secondary);
 }
 
+/* Update Available Modal */
+.modal-update {
+  width: min(540px, 100%);
+}
+
+.update-modal-body {
+  gap: 14px;
+}
+
+.update-modal-hero {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, #eff5ff 0%, #f8faff 100%);
+  border: 1px solid var(--cobalt-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-ver-flow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.update-ver-arrow {
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.update-modal-subtitle {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.update-modal-notes-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-modal-notes-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.update-modal-notes {
+  margin: 0;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.update-progress-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--cobalt-border);
+  background: var(--cobalt-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.update-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  color: #1e3a8a;
+}
+
+.update-progress-track {
+  height: 8px;
+}
+
+.progress-fill.is-restarting {
+  animation: update-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes update-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.update-progress-error {
+  font-size: 12px;
+  color: var(--crimson);
+  line-height: 1.5;
+}
+
+.update-modal-safe-tip {
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .course-pick-search {
   flex: 1;
   min-width: 180px;

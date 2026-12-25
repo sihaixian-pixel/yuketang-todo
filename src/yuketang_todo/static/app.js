@@ -24,9 +24,14 @@
   let courseFetchError = "";
   let initialVersionCheckHandled = false;
   let loadedAppVersion = "";
-  let startupUpdatePolled = false;
+  let startupUpdatePollCount = 0;
   let currentUpgradeFrom = "";
   let updateBannerDismissed = false;
+  let updateModalAutoShown = false;
+  let awaitingUpdateRestart = false;
+  let updateRestartTimer = null;
+  let updateRestartAttempts = 0;
+  let updateProgressTimer = null;
   let activeHelpTab = "guide";
   let quickDeadlineManual = false;
   let quickAutoMatched = false;
@@ -306,6 +311,9 @@
   }
 
   function closeModal(id) {
+    if (id === "update-modal" && (awaitingUpdateRestart || isSelfUpdateRunning())) {
+      return;
+    }
     const m = $(id);
     if (!m) return;
     const wasOpen = m.classList.contains("open");
@@ -313,6 +321,7 @@
     m.setAttribute("aria-hidden", "true");
     if (id === "help-modal" && wasOpen) {
       acknowledgeCurrentVersionIfNeeded();
+      maybeAutoOpenUpdateModal();
     }
   }
 
@@ -450,18 +459,176 @@
     openModal("help-modal");
   }
 
+  function isSelfUpdateRunning() {
+    return (
+      Boolean(appState?.update_info?.updating) ||
+      Boolean(appState?.update_info?.restarting) ||
+      (appState?.sync_job?.status === "running" && appState?.sync_job?.action === "update:apply")
+    );
+  }
+
+  function renderUpdateModal() {
+    const u = appState?.update_info || {};
+    const curVer = appState?.app_version || u.current_version || "";
+    const latestVer = u.latest_version || "";
+    $("update-modal-title").textContent = latestVer ? `发现新版本 v${latestVer}` : "发现新版本";
+    $("update-modal-ver-current").textContent = curVer ? `当前 v${curVer}` : "当前版本";
+    $("update-modal-ver-latest").textContent = latestVer ? `新版 v${latestVer}` : "最新版本";
+
+    const releaseTitle =
+      u.release_name && u.release_name !== `v${latestVer}` ? u.release_name : "包含最新功能优化与问题修复";
+    const pubDate = u.published_at ? ` · 发布于 ${String(u.published_at).slice(0, 10)}` : "";
+    $("update-modal-release-name").textContent = `${releaseTitle}${pubDate}`;
+
+    $("update-modal-notes").textContent =
+      (u.release_notes || "").trim() || "请点击下方按钮更新，或前往 GitHub 发布页查看完整更新说明。";
+
+    const safeDl =
+      safeHttpUrl(u.exe_url || u.release_url) ||
+      "https://github.com/sihaixian-pixel/yuketang-todo/releases";
+    $("btn-update-modal-download").href = safeDl;
+
+    const updatingNow = isSelfUpdateRunning() || awaitingUpdateRestart;
+    const canAuto = Boolean(appState?.can_self_update && u.exe_url);
+    const applyBtn = $("btn-update-modal-apply");
+    applyBtn.classList.toggle("hidden", !canAuto);
+    applyBtn.disabled = updatingNow || appState?.sync_job?.status === "running";
+    applyBtn.textContent = awaitingUpdateRestart || u.restarting
+      ? "正在重启并进入新版..."
+      : updatingNow
+        ? "正在下载新版..."
+        : "一键自动更新";
+
+    const laterBtn = $("btn-update-modal-later");
+    laterBtn.disabled = updatingNow;
+    $("btn-update-modal-close").disabled = updatingNow;
+
+    const progBox = $("update-modal-progress");
+    const progText = $("update-progress-text");
+    const progPct = $("update-progress-pct");
+    const progBar = $("update-progress-bar");
+    const progErr = $("update-progress-error");
+
+    const errMsg = String(u.update_error || "").trim();
+    if (updatingNow || errMsg) {
+      progBox.classList.remove("hidden");
+      const pct = awaitingUpdateRestart || u.restarting ? 100 : Number(u.progress_pct || 0);
+      progText.textContent = awaitingUpdateRestart || u.restarting
+        ? "新版下载完成，正在自动替换并重启，请稍候（即将自动刷新页面）..."
+        : u.progress_text || (errMsg ? "自动更新未能完成" : "正在下载新版本...");
+      progPct.textContent = `${pct}%`;
+      progBar.style.width = `${pct}%`;
+      progBar.classList.toggle("is-restarting", Boolean(awaitingUpdateRestart || u.restarting));
+
+      if (errMsg && !updatingNow) {
+        progErr.textContent = errMsg;
+        progErr.classList.remove("hidden");
+      } else {
+        progErr.classList.add("hidden");
+      }
+    } else {
+      progBox.classList.add("hidden");
+      progErr.classList.add("hidden");
+    }
+  }
+
+  function openUpdateModal() {
+    if (!appState) return;
+    renderUpdateModal();
+    openModal("update-modal");
+  }
+
+  function maybeAutoOpenUpdateModal() {
+    if (!appState || updateModalAutoShown || updateBannerDismissed) return;
+    const u = appState.update_info || {};
+    if (!u.has_update || !u.latest_version) return;
+    if (document.querySelector(".modal-backdrop.open")) return;
+    updateModalAutoShown = true;
+    openUpdateModal();
+  }
+
+  function stopUpdateProgressPolling() {
+    if (updateProgressTimer) {
+      clearInterval(updateProgressTimer);
+      updateProgressTimer = null;
+    }
+  }
+
+  function startWaitingForUpdateRestart() {
+    if (awaitingUpdateRestart) return;
+    awaitingUpdateRestart = true;
+    updateRestartAttempts = 0;
+    stopUpdateProgressPolling();
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    openUpdateModal();
+    renderUpdateBanner();
+
+    const oldVersion = loadedAppVersion || appState?.app_version || "";
+    updateRestartTimer = setInterval(async () => {
+      updateRestartAttempts += 1;
+      try {
+        const resp = await fetch("/api/state", { cache: "no-store" });
+        if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && typeof data === "object") {
+            const newVer = String(data.app_version || "");
+            const stillRestarting = Boolean(data.update_info?.restarting);
+            // Reload once new version answers OR restarted server comes back cleanly
+            if ((newVer && oldVersion && newVer !== oldVersion) || (!stillRestarting && updateRestartAttempts >= 2)) {
+              clearInterval(updateRestartTimer);
+              updateRestartTimer = null;
+              $("update-progress-text").textContent = "新版本已启动，正在自动刷新页面...";
+              setTimeout(() => window.location.reload(), 250);
+              return;
+            }
+          }
+        }
+      } catch {
+        // Expected while the old server exits and the new exe replaces & starts
+      }
+
+      if (updateRestartAttempts >= 45) {
+        clearInterval(updateRestartTimer);
+        updateRestartTimer = null;
+        awaitingUpdateRestart = false;
+        if (appState?.update_info) {
+          appState.update_info.updating = false;
+          appState.update_info.restarting = false;
+          appState.update_info.update_error =
+            "等待自动重启超时。如果程序已完成替换，请关闭此窗口后重新双击程序打开；或点击「前往下载新版」手动覆盖。";
+        }
+        renderUpdateModal();
+        renderUpdateBanner();
+      }
+    }, 1000);
+  }
+
   function renderUpdateBanner() {
     const banner = $("update-banner");
     const helpBtn = $("btn-help");
+    const topUpdateBtn = $("btn-topbar-update");
     const changelogTab = document.querySelector('.help-tab[data-help-tab="changelog"]');
     const u = appState?.update_info || {};
     const hasUpdate = Boolean(u.has_update && u.latest_version);
 
     if (helpBtn) {
-      helpBtn.classList.toggle("btn-has-update", hasUpdate);
+      helpBtn.classList.toggle("btn-has-update", false);
+    }
+    if (topUpdateBtn) {
+      topUpdateBtn.classList.toggle("btn-has-update", hasUpdate);
+      topUpdateBtn.title = hasUpdate
+        ? `发现新版本 v${u.latest_version}，点击查看并更新`
+        : "检查是否有新版本";
     }
     if (changelogTab) {
       changelogTab.classList.toggle("has-dot", hasUpdate);
+    }
+
+    if ($("update-modal")?.classList.contains("open")) {
+      renderUpdateModal();
     }
 
     if (!hasUpdate || updateBannerDismissed) {
@@ -478,9 +645,14 @@
 
     const applyBtn = $("btn-update-apply");
     const canAuto = Boolean(appState.can_self_update && u.exe_url);
+    const updatingNow = isSelfUpdateRunning() || awaitingUpdateRestart;
     applyBtn.classList.toggle("hidden", !canAuto);
-    applyBtn.disabled = appState.sync_job.status === "running" || Boolean(u.restarting);
-    applyBtn.textContent = u.restarting ? "正在重启更新..." : "一键自动更新";
+    applyBtn.disabled = appState.sync_job.status === "running" || updatingNow;
+    applyBtn.textContent = awaitingUpdateRestart || u.restarting
+      ? "正在重启更新..."
+      : updatingNow
+        ? `正在下载 (${u.progress_pct || 0}%)...`
+        : "一键自动更新";
 
     const dlLink = $("btn-update-download");
     const safeDl = safeHttpUrl(u.exe_url || u.release_url) || "https://github.com/sihaixian-pixel/yuketang-todo/releases";
@@ -489,10 +661,26 @@
     banner.classList.remove("hidden");
   }
 
-  async function handleCheckUpdate() {
-    const btn = $("btn-check-update");
-    btn.disabled = true;
-    btn.classList.add("is-loading");
+  async function handleCheckUpdate(fromTopbar = false) {
+    const helpCheckBtn = $("btn-check-update");
+    const topBtn = $("btn-topbar-update");
+    if (fromTopbar && appState?.update_info?.has_update && appState?.update_info?.latest_version) {
+      updateBannerDismissed = false;
+      renderUpdateBanner();
+      openUpdateModal();
+      return;
+    }
+
+    if (helpCheckBtn) {
+      helpCheckBtn.disabled = true;
+      helpCheckBtn.classList.add("is-loading");
+    }
+    if (topBtn) {
+      topBtn.disabled = true;
+      topBtn.classList.add("is-loading");
+      const lbl = topBtn.querySelector(".btn-label");
+      if (lbl) lbl.textContent = "检查中...";
+    }
     setUpdateCheckStatus("正在检查更新...", "checking");
     try {
       const info = await api("/api/update-check");
@@ -502,22 +690,42 @@
         renderChangelogPanel();
       }
       if (!info.ok) {
-        setUpdateCheckStatus(info.error || "检查失败，请稍后重试", "error");
+        const msg = info.error || "检查失败，请稍后重试";
+        setUpdateCheckStatus(msg, "error");
+        if (fromTopbar) showToast(msg);
       } else if (info.has_update) {
+        updateBannerDismissed = false;
+        updateModalAutoShown = true;
         setUpdateCheckStatus(`发现新版本 v${info.latest_version}`, "update");
-        switchHelpTab("changelog");
+        renderUpdateBanner();
+        if (fromTopbar) {
+          openUpdateModal();
+        } else {
+          switchHelpTab("changelog");
+        }
       } else {
-        setUpdateCheckStatus(`已是最新版本 v${appState?.app_version || info.current_version}`, "ok");
+        const msg = `已是最新版本 v${appState?.app_version || info.current_version}`;
+        setUpdateCheckStatus(msg, "ok");
+        if (fromTopbar) showToast(msg);
       }
     } catch (err) {
-      if (err && (err.status === 404 || /not found/i.test(String(err.message || "")))) {
-        setUpdateCheckStatus("后台仍在运行旧版本服务，请先点右上角「退出」再重开", "error");
-      } else {
-        setUpdateCheckStatus(err?.message || "检查更新失败，请稍后重试", "error");
-      }
+      const msg =
+        err && (err.status === 404 || /not found/i.test(String(err.message || "")))
+          ? "后台仍在运行旧版本服务，请先点右上角「退出」再重开"
+          : err?.message || "检查更新失败，请稍后重试";
+      setUpdateCheckStatus(msg, "error");
+      if (fromTopbar) showToast(msg);
     } finally {
-      btn.disabled = false;
-      btn.classList.remove("is-loading");
+      if (helpCheckBtn) {
+        helpCheckBtn.disabled = false;
+        helpCheckBtn.classList.remove("is-loading");
+      }
+      if (topBtn) {
+        topBtn.disabled = false;
+        topBtn.classList.remove("is-loading");
+        const lbl = topBtn.querySelector(".btn-label");
+        if (lbl) lbl.textContent = "检查更新";
+      }
     }
   }
 
@@ -527,16 +735,28 @@
       showToast("未找到单文件安装包链接，请点击「前往下载新版」");
       return;
     }
-    if (!window.confirm(`确定自动下载并升级到 v${u.latest_version} 吗？\n升级过程会保留本机 data/ 数据与登录态，下载完成后自动重启。`)) {
-      return;
-    }
     try {
       closeModal("help-modal");
-      userOpenedLogs = true;
+      if (appState?.update_info) {
+        appState.update_info.updating = true;
+        appState.update_info.progress_pct = 0;
+        appState.update_info.progress_text = "正在连接 GitHub 下载新版本...";
+        appState.update_info.update_error = "";
+        appState.update_info.restarting = false;
+      }
+      openUpdateModal();
       await api("/api/update/apply", { method: "POST", body: { exe_url: u.exe_url } });
-      showToast("正在后台下载新版本，请查看右下角进度日志...");
+      stopUpdateProgressPolling();
+      updateProgressTimer = setInterval(() => {
+        if (!awaitingUpdateRestart) refreshState();
+      }, 500);
       await refreshState();
     } catch (err) {
+      if (appState?.update_info) {
+        appState.update_info.updating = false;
+        appState.update_info.update_error = err.message;
+      }
+      renderUpdateModal();
       showToast(err.message);
     }
   }
@@ -942,7 +1162,8 @@
   function renderLogs() {
     const job = appState.sync_job;
     const drawer = $("log-drawer");
-    const shouldShow = userOpenedLogs || job.status === "running";
+    const shouldShow =
+      userOpenedLogs || (job.status === "running" && job.action !== "update:apply");
     drawer.classList.toggle("hidden", !shouldShow);
     $("log-status-dot").classList.toggle("running", job.status === "running");
     $("log-drawer-label").textContent =
@@ -1013,16 +1234,24 @@
       }
 
       if (
-        !startupUpdatePolled &&
+        startupUpdatePollCount < 2 &&
         appState.app_version &&
         !appState.update_info?.checked_at
       ) {
-        startupUpdatePolled = true;
+        startupUpdatePollCount += 1;
+        const delayMs = startupUpdatePollCount === 1 ? 2200 : 3200;
         setTimeout(() => {
-          if (appState && appState.sync_job.status === "idle") {
+          if (appState && appState.sync_job.status === "idle" && !appState.update_info?.checked_at) {
             refreshState();
           }
-        }, 3500);
+        }, delayMs);
+      }
+
+      maybeAutoOpenUpdateModal();
+
+      if (appState.update_info?.restarting) {
+        startWaitingForUpdateRestart();
+        return;
       }
 
       const nowRunning = appState.sync_job.status === "running";
@@ -1048,18 +1277,28 @@
             if ($("courses-modal")?.classList.contains("open")) {
               renderCoursesModalList();
             }
+          } else if (finishedAction === "update:apply") {
+            stopUpdateProgressPolling();
+            if (appState.sync_job.last_error) {
+              renderUpdateModal();
+              showToast(appState.sync_job.last_error);
+            } else {
+              startWaitingForUpdateRestart();
+            }
           } else if (appState.sync_job.last_error) {
             showToast(appState.sync_job.last_error);
           } else if (finishedAction === "login:yuketang") {
             showToast("长江雨课堂登录成功，会话已保存");
-          } else if (finishedAction === "update:apply") {
-            showToast("新版下载完成，正在自动替换并重启...");
           } else {
             showToast(appState.meta.last_sync_message || "同步已完成");
           }
         }
       }
     } catch (err) {
+      if (isSelfUpdateRunning() && !awaitingUpdateRestart) {
+        startWaitingForUpdateRestart();
+        return;
+      }
       console.error(err);
     }
   }
@@ -1414,13 +1653,19 @@
       userOpenedLogs = false;
       $("log-drawer").classList.add("hidden");
     });
+    $("btn-topbar-update").addEventListener("click", () => handleCheckUpdate(true));
     $("btn-help").addEventListener("click", () => openHelpModal("guide", ""));
     document.querySelectorAll(".help-tab").forEach((btn) => {
       btn.addEventListener("click", () => switchHelpTab(btn.dataset.helpTab));
     });
-    $("btn-check-update").addEventListener("click", handleCheckUpdate);
-    $("btn-update-notes").addEventListener("click", () => openHelpModal("changelog", ""));
+    $("btn-check-update").addEventListener("click", () => handleCheckUpdate(false));
+    $("btn-update-notes").addEventListener("click", openUpdateModal);
     $("btn-update-apply").addEventListener("click", triggerSelfUpdate);
+    $("btn-update-modal-apply").addEventListener("click", triggerSelfUpdate);
+    $("btn-update-modal-later").addEventListener("click", () => {
+      updateModalAutoShown = true;
+      closeModal("update-modal");
+    });
     $("btn-update-dismiss").addEventListener("click", () => {
       updateBannerDismissed = true;
       renderUpdateBanner();
